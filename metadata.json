@@ -1,0 +1,6 @@
+{
+  "name": "GoalRush Stickman 3D",
+  "description": "3D arcade-simulation football game featuring articulated 3D stickman players, realistic Magnus-spin ball physics, and multi-angle broadcast cameras.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
