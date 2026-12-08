@@ -1,7 +1,7 @@
 import * as THREE from 'three';
 import { AerialSystem } from './AerialSystem';
 import { AIController } from './AIController';
-import type { Ball } from './Ball';
+import { BALL_AIR_DRAG, type Ball } from './Ball';
 import {
   DIFFICULTY_PROFILES,
   FORMATIONS,
@@ -11,6 +11,7 @@ import {
   getTacticalAnchor,
 } from './Formations';
 import { GoalkeeperAI } from './GoalkeeperAI';
+import { PassingSystem } from './PassingSystem';
 import type { PhysicsEngine } from './PhysicsEngine';
 import {
   PENALTY_BOX_DEPTH,
@@ -522,15 +523,23 @@ export class TeamManager {
     const dx = receiver.position.x - ball.position.x;
     const dz = receiver.position.z - ball.position.z;
     const dist = Math.hypot(dx, dz) || 1;
-    // Controlled, low-powered, 100%-accurate ground pass directly to the teammate's feet
-    const speed = THREE.MathUtils.clamp(dist * 0.75 + 3.4, 7.6, 10.6);
+    // Calibrated low-powered, 100%-accurate ground pass directly to the teammate's feet
+    const kickoffSolved = PassingSystem.solveGroundLaunch(dist, 3.6, 6.0, 10.2);
 
-    _kickVelTmp.set((dx / dist) * speed, 0.08, (dz / dist) * speed);
+    _kickVelTmp.set((dx / dist) * kickoffSolved.launchSpeed, 0.03, (dz / dist) * kickoffSolved.launchSpeed);
     passer.facingYaw = Math.atan2(dx, dz);
     passer.triggerKickAnim();
     passer.dribbleTouchCooldown = 0.4;
     passer.possessionGraceTimer = 0;
     ball.kick(_kickVelTmp, undefined, team, passer.id);
+    ball.markPassInFlight(
+      team,
+      receiver.id,
+      receiver.position.x,
+      receiver.position.z,
+      false,
+      Math.max(1.25, kickoffSolved.flightTime + 0.5)
+    );
     sound.playKick(0.42);
     this.kickoffWaitForTouch = false;
 
@@ -683,6 +692,7 @@ export class TeamManager {
     storeTarget(this.awayPlayers[0].id, 0, awayGkZ);
 
     const squad = evt.awardedTo === 'home' ? this.homePlayers : this.awayPlayers;
+    const oppSquad = evt.awardedTo === 'home' ? this.awayPlayers : this.homePlayers;
     let taker = this.getFirstActiveOutfield(evt.awardedTo, 6);
     if (evt.type === 'Goal Kick') {
       // Law 16: Goalkeeper takes Goal Kicks from the 6-yard goal area
@@ -705,6 +715,45 @@ export class TeamManager {
       }
     }
 
+    // Realistic Throw-In Receiver & Defender Positioning (Law 15):
+    // Offer 3 clear passing options (short check-in, down-the-line runner, central outlet) & keep defenders >= 3.2m away
+    if (evt.type === 'Throw-in') {
+      const inwardX = evt.restartPos.x >= 0 ? -1 : 1;
+      const attacksNorth = evt.awardedTo === 'home' ? this.homeAttacksNorth : !this.homeAttacksNorth;
+      const atkDirZ = attacksNorth ? -1 : 1;
+      const candidates = squad
+        .filter((p) => p !== taker && p.role !== 'GK' && !p.hasRedCard)
+        .sort((a, b) => a.position.distanceTo(evt.restartPos) - b.position.distanceTo(evt.restartPos));
+
+      if (candidates[0]) {
+        // Short check-in option ~6.2m inside the pitch
+        const sx = THREE.MathUtils.clamp(evt.restartPos.x + inwardX * 6.0, -(PITCH_HALF_W - 2.0), PITCH_HALF_W - 2.0);
+        const sz = THREE.MathUtils.clamp(evt.restartPos.z - atkDirZ * 1.6, -(PITCH_HALF_L - 3.0), PITCH_HALF_L - 3.0);
+        storeTarget(candidates[0].id, sx, sz);
+      }
+      if (candidates[1]) {
+        // Down-the-line wing run ~10.8m forward along flank
+        const wx = THREE.MathUtils.clamp(evt.restartPos.x + inwardX * 3.4, -(PITCH_HALF_W - 2.2), PITCH_HALF_W - 2.2);
+        const wz = THREE.MathUtils.clamp(evt.restartPos.z + atkDirZ * 10.5, -(PITCH_HALF_L - 3.0), PITCH_HALF_L - 3.0);
+        storeTarget(candidates[1].id, wx, wz);
+      }
+      if (candidates[2]) {
+        // Central midfield support triangle ~11.5m inward
+        const cx = THREE.MathUtils.clamp(evt.restartPos.x + inwardX * 11.2, -(PITCH_HALF_W - 2.5), PITCH_HALF_W - 2.5);
+        const cz = THREE.MathUtils.clamp(evt.restartPos.z + atkDirZ * 3.4, -(PITCH_HALF_L - 3.5), PITCH_HALF_L - 3.5);
+        storeTarget(candidates[2].id, cx, cz);
+      }
+
+      // Enforce Law 15 defender clearance (>= 3.4m from throw-in spot)
+      for (const opp of oppSquad) {
+        if (opp.role === 'GK' || opp.hasRedCard) continue;
+        const t = this.setPieceTargets.get(opp.id);
+        if (t) {
+          pushAwayFromRestart(t, 4.2);
+        }
+      }
+    }
+
     const targetGoalZ =
       evt.awardedTo === 'home'
         ? this.homeAttacksNorth
@@ -713,19 +762,29 @@ export class TeamManager {
         : this.homeAttacksNorth
           ? PITCH_HALF_L
           : -PITCH_HALF_L;
-    const lookX = 0;
-    const lookZ = evt.type === 'Corner Kick' || evt.type === 'Free Kick' || evt.type === 'Penalty' ? targetGoalZ : 0;
+    const lookX = evt.type === 'Throw-in' ? 0 : 0;
+    const lookZ =
+      evt.type === 'Corner Kick' || evt.type === 'Free Kick' || evt.type === 'Penalty'
+        ? targetGoalZ
+        : evt.type === 'Throw-in'
+          ? evt.restartPos.z
+          : 0;
     const yawToTarget = Math.atan2(lookX - evt.restartPos.x, lookZ - evt.restartPos.z);
 
     // Smoothly steer taker right up to the ball spot via velocity integration (zero teleporting, zero ghost kicks!)
     taker.clearActiveActionsForSetPiece();
     this.activeSetPieceTakerId = taker.id;
     this.pendingSetPieceKickInput = null;
-    storeTarget(
-      taker.id,
-      evt.restartPos.x - Math.sin(yawToTarget) * 0.72,
-      evt.restartPos.z - Math.cos(yawToTarget) * 0.72
-    );
+    if (evt.type === 'Throw-in') {
+      const sideSign = evt.restartPos.x >= 0 ? 1 : -1;
+      storeTarget(taker.id, sideSign * (PITCH_HALF_W + 0.14), evt.restartPos.z);
+    } else {
+      storeTarget(
+        taker.id,
+        evt.restartPos.x - Math.sin(yawToTarget) * 0.72,
+        evt.restartPos.z - Math.cos(yawToTarget) * 0.72
+      );
+    }
 
     ball.placeAt(evt.restartPos.x, evt.restartPos.z);
 
@@ -765,6 +824,9 @@ export class TeamManager {
         const approach = THREE.MathUtils.clamp(d / 1.15, 0.55, 1.0);
         _posTmp.set((dx / d) * approach, 0, (dz / d) * approach);
         taker.updateAI(dt, _posTmp, d > 1.35, 1.32, d < 2.2 ? yawToBall : null, ball, sound, false, false, false);
+      } else if (evt.type === 'Throw-in') {
+        const inwardYaw = Math.atan2(-taker.position.x, 0);
+        taker.stepThrowInHold(dt, inwardYaw, ball);
       } else {
         taker.updateAI(dt, _posTmp.set(0, 0, 0), false, 0.85, yawToBall, ball, sound, false, false, false);
       }
@@ -798,6 +860,7 @@ export class TeamManager {
 
   public executeAISetPiece(evt: OutOfBoundsEvent, ball: Ball, sound: SoundFX): StickmanPlayer {
     const squad = evt.awardedTo === 'home' ? this.homePlayers : this.awayPlayers;
+    const oppSquad = evt.awardedTo === 'home' ? this.awayPlayers : this.homePlayers;
     let taker = this.getPlayerById(this.activeSetPieceTakerId);
     if (!taker || taker.team !== evt.awardedTo || taker.hasRedCard) {
       taker = this.getFirstActiveOutfield(evt.awardedTo, 6);
@@ -811,7 +874,14 @@ export class TeamManager {
       if (mate === taker || mate.role === 'GK' || mate.hasRedCard) continue;
       const dist = mate.position.distanceTo(ball.position);
       const preferredDist = evt.type === 'Goal Kick' ? 19 : evt.type === 'Throw-in' ? 10 : evt.type === 'Corner Kick' ? 16 : 14;
-      const score = 28 - Math.abs(dist - preferredDist);
+      let nearestOpp = 10.0;
+      for (const opp of oppSquad) {
+        if (opp.hasRedCard) continue;
+        const dO = opp.position.distanceTo(mate.position);
+        if (dO < nearestOpp) nearestOpp = dO;
+      }
+      const opennessBonus = nearestOpp < 2.2 ? -10.0 : Math.min(nearestOpp, 7.5) * 1.5;
+      const score = 28 - Math.abs(dist - preferredDist) + opennessBonus;
       if (score > bestScore) {
         bestScore = score;
         target = mate;
@@ -843,16 +913,19 @@ export class TeamManager {
       const vy = THREE.MathUtils.clamp(0.5 * g * flightTime, 7.2, 10.6);
       _kickVelTmp.set((dx / dist) * horizSpeed, vy, (dz / dist) * horizSpeed);
     } else if (evt.type === 'Throw-in') {
-      // Accurate low-arc chest-height Throw-In (controlled speed) straight to teammate's feet
-      const dx = target.position.x - ball.position.x;
-      const dz = target.position.z - ball.position.z;
+      // True two-handed overhead Throw-In release from head height (1.88m) — NEVER kicked!
+      const dx = target.position.x - taker.position.x;
+      const dz = target.position.z - taker.position.z;
       const dist = Math.hypot(dx, dz) || 1;
-      taker.facingYaw = Math.atan2(dx, dz);
-      const horizSpeed = THREE.MathUtils.clamp(dist * 0.65 + 2.6, 7.2, 10.6);
-      const flightTime = THREE.MathUtils.clamp(dist / horizSpeed, 0.4, 1.1);
-      ball.position.y = 1.52;
-      const vy = THREE.MathUtils.clamp(0.5 * g * flightTime - 1.32 / flightTime, 1.0, 2.75);
-      _kickVelTmp.set((dx / dist) * horizSpeed, vy, (dz / dist) * horizSpeed);
+      const nx = dx / dist;
+      const nz = dz / dist;
+      taker.facingYaw = Math.atan2(nx, nz);
+      const horizSpeed = THREE.MathUtils.clamp(dist * 0.62 + 2.8, 7.4, 11.4);
+      const flightTime = THREE.MathUtils.clamp(dist / horizSpeed, 0.36, 1.15);
+      const releaseY = 1.88;
+      ball.position.set(taker.position.x + nx * 0.32, releaseY, taker.position.z + nz * 0.32);
+      const vy = THREE.MathUtils.clamp((0.45 - releaseY + 0.5 * g * flightTime * flightTime) / flightTime, 0.9, 3.6);
+      _kickVelTmp.set(nx * horizSpeed, vy, nz * horizSpeed);
     } else {
       const dx = target.position.x - ball.position.x;
       const dz = target.position.z - ball.position.z;
@@ -866,15 +939,22 @@ export class TeamManager {
       _kickVelTmp.set((dx / dist) * speed, loft, (dz / dist) * speed);
     }
 
-    taker.triggerKickAnim();
-    taker.dribbleTouchCooldown = 0.35;
+    if (evt.type === 'Throw-in') {
+      taker.triggerThrowInAnim();
+      sound.playBounce(2.4);
+    } else {
+      taker.triggerKickAnim();
+      sound.playKick(0.56);
+    }
+    taker.dribbleTouchCooldown = 0.38;
     ball.kick(_kickVelTmp, undefined, evt.awardedTo, taker.id);
     if (evt.type === 'Penalty') {
       ball.markShotTriggered(evt.awardedTo, 0.78);
+    } else if (target) {
+      ball.markPassInFlight(evt.awardedTo, target.id, target.position.x, target.position.z, false, 1.9);
     }
     this.setPieceTargets.clear();
     this.activeSetPieceTakerId = null;
-    sound.playKick(0.56);
     return taker;
   }
 
@@ -1419,40 +1499,67 @@ export class TeamManager {
 
       if (isReceivingIncomingPass) {
         const isAerial = ball.position.y > 0.65 || ball.velocity.y > 1.2;
-        let tLead = 0.24;
+        let interceptX: number;
+        let interceptZ: number;
         if (isAerial) {
-          // Solve remaining flight time to reachable trap height (~0.55m) under live ball gravity
+          // Solve remaining flight time to reachable trap height (~0.50m) with exact horizontal air drag
           const g = Math.abs(ball.gravityAccel);
-          const h = Math.max(0, ball.position.y - 0.55);
+          const h = Math.max(0, ball.position.y - 0.5);
           const disc = ball.velocity.y * ball.velocity.y + 2 * g * h;
-          tLead = THREE.MathUtils.clamp((ball.velocity.y + Math.sqrt(Math.max(0, disc))) / g, 0.12, 1.15);
+          const tLead = THREE.MathUtils.clamp((ball.velocity.y + Math.sqrt(Math.max(0, disc))) / g, 0.1, 1.35);
+          const horizDragDist = (1 - Math.exp(-BALL_AIR_DRAG * tLead)) / BALL_AIR_DRAG;
+          interceptX = THREE.MathUtils.clamp(
+            ball.position.x + ball.velocity.x * horizDragDist,
+            -(PITCH_HALF_W - 0.8),
+            PITCH_HALF_W - 0.8
+          );
+          interceptZ = THREE.MathUtils.clamp(
+            ball.position.z + ball.velocity.z * horizDragDist,
+            -(PITCH_HALF_L - 1.0),
+            PITCH_HALF_L - 1.0
+          );
         } else {
           const distNow = Math.hypot(
             ball.position.x - this.activeUserPlayer.position.x,
             ball.position.z - this.activeUserPlayer.position.z
           );
           const ballSpd = Math.hypot(ball.velocity.x, ball.velocity.z);
-          tLead = THREE.MathUtils.clamp(distNow / Math.max(8.0, ballSpd + 4.0), 0.08, 0.42);
+          const tLead = THREE.MathUtils.clamp(distNow / Math.max(6.8, ballSpd + 4.2), 0.08, 0.62);
+          ball.predictGroundPosition(tLead, _predBallPos);
+          // For through balls still far away, blend slightly toward target space so striker sprints cleanly onto the path
+          if (ball.activePassIsThrough && distNow > 5.0) {
+            _predBallPos.x = THREE.MathUtils.lerp(_predBallPos.x, ball.activePassTargetPos.x, 0.35);
+            _predBallPos.z = THREE.MathUtils.lerp(_predBallPos.z, ball.activePassTargetPos.z, 0.35);
+          }
+          interceptX = THREE.MathUtils.clamp(_predBallPos.x, -(PITCH_HALF_W - 0.8), PITCH_HALF_W - 0.8);
+          interceptZ = THREE.MathUtils.clamp(_predBallPos.z, -(PITCH_HALF_L - 1.0), PITCH_HALF_L - 1.0);
         }
-        const interceptX = THREE.MathUtils.clamp(ball.position.x + ball.velocity.x * tLead, -(PITCH_HALF_W - 0.8), PITCH_HALF_W - 0.8);
-        const interceptZ = THREE.MathUtils.clamp(ball.position.z + ball.velocity.z * tLead, -(PITCH_HALF_L - 1.0), PITCH_HALF_L - 1.0);
+
         const ix = interceptX - this.activeUserPlayer.position.x;
         const iz = interceptZ - this.activeUserPlayer.position.z;
         const iDist = Math.hypot(ix, iz);
-        if (iDist > 0.25) {
+        const moveLen = worldMoveDir.length();
+
+        if (iDist > 0.34) {
           const toIX = ix / iDist;
           const toIZ = iz / iDist;
-          const moveLen = worldMoveDir.length();
-          const lockWeight = iDist < 4.5 ? 0.84 : 0.72;
-          const ux = moveLen > 0.1 ? worldMoveDir.x / moveLen : 0;
-          const uz = moveLen > 0.1 ? worldMoveDir.z / moveLen : 0;
+          // Smoothly taper lock assist as receiver reaches the ball so user steering transitions seamlessly into first touch!
+          const distTaper = THREE.MathUtils.clamp((iDist - 0.34) / 2.2, 0.25, 1.0);
+          const lockWeight = moveLen > 0.14 ? 0.32 + distTaper * 0.48 : 0.92;
+          const ux = moveLen > 0.14 ? worldMoveDir.x / moveLen : 0;
+          const uz = moveLen > 0.14 ? worldMoveDir.z / moveLen : 0;
           const bx = ux * (1 - lockWeight) + toIX * lockWeight;
           const bz = uz * (1 - lockWeight) + toIZ * lockWeight;
           const bLen = Math.hypot(bx, bz) || 1;
-          _posTmp.set(bx / bLen, 0, bz / bLen);
+          // Approach cleanly without overshooting when user isn't steering
+          const mag = moveLen > 0.14 ? Math.max(moveLen, 0.72) : THREE.MathUtils.clamp(iDist / 1.35, 0.38, 1.0);
+          _posTmp.set((bx / bLen) * mag, 0, (bz / bLen) * mag);
           effectiveMoveDir = _posTmp;
+        } else if (moveLen > 0.16) {
+          // User is actively steering into their stride/turn -> NEVER force a dead stop!
+          effectiveMoveDir = worldMoveDir;
         } else {
-          // Hold firmly on the landing spot to cushion the ball cleanly
+          // Stationary reception: hold position cleanly to cushion the incoming ball at feet
           _posTmp.set(0, 0, 0);
           effectiveMoveDir = _posTmp;
         }
@@ -1611,6 +1718,13 @@ export class TeamManager {
         }
       }
 
+      if (stepRes.standingTackleFouledVictim && this.foulCheckCooldown <= 0 && !ball.goalScoredLock && !ball.outOfBoundsLock) {
+        this.foulCheckCooldown = 2.4;
+        const victim = stepRes.standingTackleFouledVictim;
+        const inBox = this.isInOffenderPenaltyBox(this.activeUserPlayer.team, victim.position);
+        callbacks.onFoul?.(this.activeUserPlayer, victim.position, inBox);
+      }
+
       // If GK just passed/kicked/cleared after DROP BALL, switch user control cleanly back to outfielder
       if (
         this.activeUserPlayer === this.homePlayers[0] &&
@@ -1661,7 +1775,9 @@ export class TeamManager {
           physics,
           onDistribute: (mode, receiver) => {
             if (mode === 'kick' || mode === 'throw') {
-              callbacks.onPassAttempt?.(this.homePlayers[0], true);
+              if (mode === 'throw' || receiver !== null) {
+                callbacks.onPassAttempt?.(this.homePlayers[0], true);
+              }
               if (receiver) {
                 this.switchControlTo(receiver);
                 this.incomingPassReceiverId = receiver.id;
@@ -1685,7 +1801,16 @@ export class TeamManager {
         this.activeUserPlayer.setControlled(true);
       }
     }
-    this.awayGK.update(dt, ball, this.awayPlayers, profile, sound, callbacks.onSave, this.homePlayers);
+    this.awayGK.update(dt, ball, this.awayPlayers, profile, sound, callbacks.onSave, this.homePlayers, {
+      active: false,
+      input,
+      worldMoveDir,
+      onDistribute: (mode, receiver) => {
+        if (mode === 'throw' || (mode === 'kick' && receiver !== null)) {
+          callbacks.onPassAttempt?.(this.awayPlayers[0], true);
+        }
+      },
+    });
 
     const homeShotCb = (p: StickmanPlayer, onTarget: boolean) => {
       this.homeShots += 1;
@@ -1694,6 +1819,12 @@ export class TeamManager {
     const awayShotCb = (p: StickmanPlayer, onTarget: boolean) => {
       this.awayShots += 1;
       callbacks.onShotTaken?.(p, onTarget);
+    };
+    const standingFoulCb = (offender: StickmanPlayer, victim: StickmanPlayer) => {
+      if (this.foulCheckCooldown > 0 || ball.goalScoredLock || ball.outOfBoundsLock) return;
+      this.foulCheckCooldown = 2.4;
+      const inBox = this.isInOffenderPenaltyBox(offender.team, victim.position);
+      callbacks.onFoul?.(offender, victim.position, inBox);
     };
 
     const homeCircleHold = this.kickoffWaitForTouch && !(aiControlsAllHome && this.kickoffTeam === 'home');
@@ -1713,7 +1844,8 @@ export class TeamManager {
       this.homeAttacksNorth,
       homeShotCb,
       callbacks.onPassAttempt,
-      this.secondDefPlayer
+      this.secondDefPlayer,
+      standingFoulCb
     );
     this.aiController.updateTeamOutfield(
       dt,
@@ -1729,7 +1861,8 @@ export class TeamManager {
       this.homeAttacksNorth,
       awayShotCb,
       callbacks.onPassAttempt,
-      null
+      null,
+      standingFoulCb
     );
 
     if (!aiControlsAllHome && !this.homeGK.isHoldingBall && !userDribblingWithGk) {
@@ -1784,15 +1917,29 @@ export class TeamManager {
     void callbacks.onResetIdleTimer;
   }
 
+  private isInOffenderPenaltyBox(offenderTeam: TeamSide, spot: THREE.Vector3): boolean {
+    const offenderDefGoalZ =
+      offenderTeam === 'home'
+        ? this.homeAttacksNorth
+          ? PITCH_HALF_L
+          : -PITCH_HALF_L
+        : this.homeAttacksNorth
+          ? -PITCH_HALF_L
+          : PITCH_HALF_L;
+    return (
+      Math.abs(spot.x) <= PENALTY_BOX_HALF_W &&
+      Math.abs(spot.z - offenderDefGoalZ) <= PENALTY_BOX_DEPTH
+    );
+  }
+
   private evaluateSlideTackleFouls(ball: Ball, callbacks: TeamUpdateCallbacks): void {
     if (this.foulCheckCooldown > 0 || ball.goalScoredLock || ball.outOfBoundsLock) return;
 
     const checkSquad = (tacklers: StickmanPlayer[], victims: StickmanPlayer[]) => {
       for (const t of tacklers) {
-        // Clean ball contact first -> legally won the ball, NEVER a foul!
-        if (!t.isTackling || t.slideHitBallFirst) continue;
-        const bootX = t.position.x + t.tackleDir.x * 0.72;
-        const bootZ = t.position.z + t.tackleDir.z * 0.72;
+        if (!t.isTackling) continue;
+        const bootX = t.position.x + t.tackleDir.x * 0.76;
+        const bootZ = t.position.z + t.tackleDir.z * 0.76;
 
         for (const v of victims) {
           if (v.role === 'GK' || v.hasRedCard) continue;
@@ -1800,28 +1947,19 @@ export class TeamManager {
           const distBodyToVictim = t.position.distanceTo(v.position);
           const distToBall = Math.hypot(ball.position.x - bootX, ball.position.z - bootZ);
 
-          // Late / from-behind slide contact tripping attacker's legs before touching ball
+          // Reckless / late / from-behind slide contact tripping opponent legs
           const victimFwdX = Math.sin(v.facingYaw);
           const victimFwdZ = Math.cos(v.facingYaw);
           const fromBehindDot = t.tackleDir.x * victimFwdX + t.tackleDir.z * victimFwdZ;
-          const contactHit = distBootToVictim < 0.85 || distBodyToVictim < 0.82;
-          const ballNotTouched = distToBall > 0.88;
+          const contactHit = distBootToVictim < 0.96 || distBodyToVictim < 0.92;
+          const ballNotTouched = !t.slideHitBallFirst && distToBall > 0.72;
+          const recklessFromBehind = fromBehindDot > 0.58 && distBodyToVictim < 0.88;
 
-          if (contactHit && ballNotTouched && (v.hasBallPossession || fromBehindDot > 0.35)) {
-            this.foulCheckCooldown = 2.5;
+          if (contactHit && (ballNotTouched || recklessFromBehind) && (v.hasBallPossession || fromBehindDot > 0.25)) {
+            this.foulCheckCooldown = 2.4;
             // Realistic stumble/fall animation on tripped attacker
             v.triggerTripFall(0.75);
-            const victimGoalZ =
-              v.team === 'home'
-                ? this.homeAttacksNorth
-                  ? -PITCH_HALF_L
-                  : PITCH_HALF_L
-                : this.homeAttacksNorth
-                  ? PITCH_HALF_L
-                  : -PITCH_HALF_L;
-            const inBox =
-              Math.abs(v.position.x) <= PENALTY_BOX_HALF_W &&
-              Math.abs(v.position.z - victimGoalZ) <= PENALTY_BOX_DEPTH;
+            const inBox = this.isInOffenderPenaltyBox(t.team, v.position);
             callbacks.onFoul?.(t, v.position, inBox);
             return;
           }
@@ -1940,8 +2078,8 @@ export class TeamManager {
       if (dist < 1.5 || dist > 38.0) continue;
 
       const dot = (dx * passDir.x + dz * passDir.z) / dist;
-      if (dot > 0.35) {
-        const score = dot * 20 - dist * 0.3;
+      if (dot > 0.62) {
+        const score = dot * 24 - dist * 0.28;
         if (score > bestScore) {
           bestScore = score;
           best = mate;

@@ -87,6 +87,7 @@ export interface PlayerStepResult {
   skillMoveTriggered: boolean;
   clearedBall: boolean;
   tackleAttempted: boolean;
+  standingTackleFouledVictim?: StickmanPlayer;
 }
 
 const DEFAULT_ATTRS: PlayerAttributes = {
@@ -175,11 +176,13 @@ export class StickmanPlayer {
   private activeSkillSpinYaw = 0;
   private pendingKick: PendingKickState | null = null;
 
-  // Slide Tackle & GK Dive states
+  // Slide Tackle, Standing Tackle Recovery, Dispossession Stagger & GK Dive states
   public isTackling = false;
   public isDiving = false;
   public tackleTimer = 0;
   public tackleCooldown = 0;
+  public tackleMissRecoveryTimer = 0;
+  public dispossessStaggerTimer = 0;
   public slideHitBallFirst = false;
   public slideRecoveryTimer = 0;
   public tripFallTimer = 0;
@@ -245,6 +248,8 @@ export class StickmanPlayer {
   private gkThrowTimer = 0;
   private readonly gkThrowDuration = 0.44;
   private gkThrowOverarm = false;
+  private throwInTimer = 0;
+  private readonly throwInDuration = 0.42;
 
   // Unglued impulse-based dribbling & steep-cut recovery state
   private dribbleTouchTimer = 0;
@@ -612,15 +617,38 @@ export class StickmanPlayer {
     this.poseMode = 'gk_throw';
   }
 
+  public triggerThrowInAnim(): void {
+    this.throwInTimer = this.throwInDuration;
+    this.poseMode = 'throw_in_throw';
+  }
+
   /**
-   * Cleanly dispossesses this player after a genuine tackle or interception.
+   * Immediately syncs rendered rootGroup position after physical personal-space collision resolution
+   * so there is zero 1-frame mesh overlap between colliding players.
    */
-  public dispossess(cooldown = 0.48): void {
+  public syncPositionImmediate(): void {
+    this.rootGroup.position.x = this.position.x;
+    this.rootGroup.position.z = this.position.z;
+  }
+
+  /**
+   * Cleanly dispossesses this player after a genuine tackle or interception, applying a brief
+   * believable physical stagger/momentum reaction rather than freezing dead.
+   */
+  public dispossess(cooldown = 0.52, knockDirX = 0, knockDirZ = 0): void {
     this.hasBallPossession = false;
     this.wasInPossession = false;
     this.possessionGraceTimer = 0;
     this.pendingKick = null;
     this.dribbleTouchCooldown = Math.max(this.dribbleTouchCooldown, cooldown);
+    this.dispossessStaggerTimer = Math.max(this.dispossessStaggerTimer, 0.3);
+    // Subtle physical knockback impulse away from clean tackle impact
+    if (knockDirX !== 0 || knockDirZ !== 0) {
+      this.velocity.x = this.velocity.x * 0.48 - knockDirX * 1.4;
+      this.velocity.z = this.velocity.z * 0.48 - knockDirZ * 1.4;
+    } else {
+      this.velocity.multiplyScalar(0.62);
+    }
   }
 
   /**
@@ -648,6 +676,9 @@ export class StickmanPlayer {
     this.kickTimer = 0;
     this.standingTackleTimer = 0;
     this.gkThrowTimer = 0;
+    this.throwInTimer = 0;
+    this.tackleMissRecoveryTimer = 0;
+    this.dispossessStaggerTimer = 0;
     this.dribbleTouchTimer = 0;
     this.isTackling = false;
     this.tackleTimer = 0;
@@ -812,6 +843,28 @@ export class StickmanPlayer {
   }
 
   /**
+   * Holds the ball cleanly overhead with both hands while preparing a Touchline Throw-in (AI or User).
+   */
+  public stepThrowInHold(dt: number, lookYaw: number, ball: Ball): void {
+    this.isDiving = false;
+    this.isTackling = false;
+    this.hasBallPossession = true;
+    this.isJockeying = false;
+    this.velocity.multiplyScalar(Math.exp(-14 * dt));
+    this.dampFacingYaw(lookYaw, dt, false);
+    this.poseMode = 'throw_in_hold';
+    const fwdX = Math.sin(this.facingYaw);
+    const fwdZ = Math.cos(this.facingYaw);
+    ball.velocity.set(0, 0, 0);
+    ball.spin.set(0, 0, 0);
+    ball.position.set(this.position.x + fwdX * 0.08, 1.92, this.position.z + fwdZ * 0.08);
+    ball.commitVisuals();
+    this.updateBallTrackingAndTurning(dt, ball.position);
+    this.updateProceduralAnimation(dt, false);
+    this.syncVisualRoot();
+  }
+
+  /**
    * User-controlled update step with natural foot-touch possession, skill moves,
    * dual-context gestures, and charged passing/shooting physics.
    */
@@ -839,6 +892,9 @@ export class StickmanPlayer {
     if (this.tripFallTimer > 0) this.tripFallTimer = Math.max(0, this.tripFallTimer - dt);
     if (this.standingTackleTimer > 0) this.standingTackleTimer = Math.max(0, this.standingTackleTimer - dt);
     if (this.gkThrowTimer > 0) this.gkThrowTimer = Math.max(0, this.gkThrowTimer - dt);
+    if (this.throwInTimer > 0) this.throwInTimer = Math.max(0, this.throwInTimer - dt);
+    if (this.tackleMissRecoveryTimer > 0) this.tackleMissRecoveryTimer = Math.max(0, this.tackleMissRecoveryTimer - dt);
+    if (this.dispossessStaggerTimer > 0) this.dispossessStaggerTimer = Math.max(0, this.dispossessStaggerTimer - dt);
 
     this.poseMode =
       this.tripFallTimer > 0
@@ -847,15 +903,17 @@ export class StickmanPlayer {
           ? 'slide_recovery'
           : this.skillStunTimer > 0
             ? 'skill_stun'
-            : this.standingTackleTimer > 0
-              ? this.standingTackleIsIntercept
-                ? 'intercept_lunge'
-                : 'standing_tackle'
-              : this.gkThrowTimer > 0
-                ? 'gk_throw'
-                : this.jumpTimer > 0
-                  ? 'aerial_jump'
-                  : 'normal';
+            : this.throwInTimer > 0
+              ? 'throw_in_throw'
+              : this.standingTackleTimer > 0
+                ? this.standingTackleIsIntercept
+                  ? 'intercept_lunge'
+                  : 'standing_tackle'
+                : this.gkThrowTimer > 0
+                  ? 'gk_throw'
+                  : this.jumpTimer > 0
+                    ? 'aerial_jump'
+                    : 'normal';
 
     // Update target look lane when in possession (head tracks aim/passing/shooting lane)
     if (worldMoveDir.lengthSq() > 0.04) {
@@ -908,6 +966,18 @@ export class StickmanPlayer {
       } else if (worldMoveDir.lengthSq() > 0.04) {
         this.dampFacingYaw(Math.atan2(worldMoveDir.x, worldMoveDir.z), dt, false);
       }
+
+      // Authentic two-handed overhead Throw-in pose & ball locked in hands above head while aiming!
+      if (setPieceType === 'Throw-in' && this.throwInTimer <= 0) {
+        this.poseMode = 'throw_in_hold';
+        const fwdX = Math.sin(this.facingYaw);
+        const fwdZ = Math.cos(this.facingYaw);
+        ball.velocity.set(0, 0, 0);
+        ball.spin.set(0, 0, 0);
+        ball.position.set(this.position.x + fwdX * 0.08, 1.92, this.position.z + fwdZ * 0.08);
+        ball.commitVisuals();
+      }
+
       const ballInteraction = this.handleUserBallInteraction(
         dt,
         input,
@@ -976,39 +1046,95 @@ export class StickmanPlayer {
         sound.playBounce(4.5);
         result.tackleAttempted = true;
       }
-    } else if (input.standingTacklePressed && !this.hasBallPossession && !this.isTackling && this.tackleCooldown <= 0) {
-      // Animated Standing Tackle / Interception Lunge (reaches cleanly for the ball — zero passive touch-steal)
+    } else if (
+      input.standingTacklePressed &&
+      !this.hasBallPossession &&
+      !this.isTackling &&
+      this.tackleCooldown <= 0 &&
+      this.tackleMissRecoveryTimer <= 0
+    ) {
+      // Angle-, Distance- & Timing-Dependent Standing Tackle / Interception Lunge
       _toBall.subVectors(ball.position, this.position).setY(0);
       const dist = _toBall.length();
       const tackleStatNorm = THREE.MathUtils.clamp((this.impactStats.standTackle - 55) / 44, 0, 1);
-      const maxLungeDist = 2.05 + tackleStatNorm * 0.45;
-      const hitRadius = (1.18 + tackleStatNorm * 0.24) * (input.isSprinting ? 0.94 : 1.08);
+      const maxLungeDist = 2.0 + tackleStatNorm * 0.42;
+      const hitRadius = (1.14 + tackleStatNorm * 0.2) * (input.isSprinting ? 0.94 : 1.06);
 
       if (dist > 0.04 && dist < maxLungeDist) {
         _toBall.divideScalar(dist);
-        const lungeAdd = Math.min(2.8, 1.8 + tackleStatNorm * 1.0);
-        this.velocity.x = THREE.MathUtils.lerp(this.velocity.x, _toBall.x * (this.baseRunSpeed + lungeAdd), 0.56);
-        this.velocity.z = THREE.MathUtils.lerp(this.velocity.z, _toBall.z * (this.baseRunSpeed + lungeAdd), 0.56);
+        const lungeAdd = Math.min(2.6, 1.7 + tackleStatNorm * 0.9);
+        this.velocity.x = THREE.MathUtils.lerp(this.velocity.x, _toBall.x * (this.baseRunSpeed + lungeAdd), 0.54);
+        this.velocity.z = THREE.MathUtils.lerp(this.velocity.z, _toBall.z * (this.baseRunSpeed + lungeAdd), 0.54);
         this.facingYaw = Math.atan2(_toBall.x, _toBall.z);
         this.triggerStandingTackleAnim(false);
-        this.tackleCooldown = 0.56;
+        this.tackleCooldown = 0.62;
         this.stamina = Math.max(0, this.stamina - 2.4);
         result.tackleAttempted = true;
 
-        if (dist <= hitRadius && ball.position.y < 0.95 && !ball.isHeldByGK) {
+        if (!ball.isHeldByGK && ball.position.y < 0.95) {
+          let oppCarrier: StickmanPlayer | null = null;
           for (let i = 0; i < opponents.length; i++) {
-            const opp = opponents[i];
-            if (opp.hasBallPossession) {
-              opp.dispossess(0.5);
+            if (opponents[i].hasBallPossession && !opponents[i].hasRedCard) {
+              oppCarrier = opponents[i];
+              break;
             }
           }
-          this.hasBallPossession = true;
-          this.wasInPossession = true;
-          this.possessionGraceTimer = 0.36;
-          this.dribbleTouchCooldown = 0;
-          _kickVel.set(_toBall.x * 3.4, 0.08, _toBall.z * 3.4);
-          ball.kick(_kickVel, undefined, this.team, this.id);
-          sound.playBounce(3.4);
+
+          if (oppCarrier) {
+            const relX = this.position.x - oppCarrier.position.x;
+            const relZ = this.position.z - oppCarrier.position.z;
+            const relLen = Math.hypot(relX, relZ) || 1;
+            const oppFwdX = Math.sin(oppCarrier.facingYaw);
+            const oppFwdZ = Math.cos(oppCarrier.facingYaw);
+            // +1 = front-on clean challenge, 0 = side-by-side, -1 = directly from behind
+            const angleDot = (relX * oppFwdX + relZ * oppFwdZ) / relLen;
+            const isFromBehind = angleDot < -0.42;
+            const inGoodAngle = angleDot > -0.22;
+
+            const oppDribNorm = THREE.MathUtils.clamp((oppCarrier.impactStats.dribbling - 55) / 44, 0, 1);
+            const oppBalNorm = THREE.MathUtils.clamp((oppCarrier.impactStats.balance - 55) / 44, 0, 1);
+            const angleMod = inGoodAngle ? 0.24 : isFromBehind ? -0.34 : 0.04;
+            const distMod = THREE.MathUtils.clamp((hitRadius - dist) * 0.42, -0.22, 0.22);
+            const winProb = THREE.MathUtils.clamp(
+              0.56 + (tackleStatNorm - oppDribNorm * 0.58 - oppBalNorm * 0.22) * 0.32 + angleMod + distMod,
+              0.16,
+              0.92
+            );
+
+            if (dist <= hitRadius && Math.random() < winProb) {
+              // Clean tackle win: physical knockback on carrier + crisp ball release into stride
+              oppCarrier.dispossess(0.56, _toBall.x, _toBall.z);
+              this.hasBallPossession = true;
+              this.wasInPossession = true;
+              this.possessionGraceTimer = 0.36;
+              this.dribbleTouchCooldown = 0;
+              const releaseSpd = 3.2 + tackleStatNorm * 1.4;
+              _kickVel.set(_toBall.x * releaseSpd, 0.09, _toBall.z * releaseSpd);
+              ball.kick(_kickVel, undefined, this.team, this.id);
+              sound.playBounce(3.4);
+            } else {
+              // Missed standing tackle -> brief off-balance recovery window
+              this.tackleMissRecoveryTimer = 0.42;
+              this.velocity.multiplyScalar(0.54);
+              if (isFromBehind && relLen < 1.3 && Math.random() < 0.46) {
+                oppCarrier.triggerTripFall(0.72);
+                result.standingTackleFouledVictim = oppCarrier;
+              }
+            }
+          } else if (dist <= hitRadius) {
+            // Loose ball interception lunge
+            this.hasBallPossession = true;
+            this.wasInPossession = true;
+            this.possessionGraceTimer = 0.34;
+            this.dribbleTouchCooldown = 0;
+            _kickVel.set(_toBall.x * 3.1, 0.08, _toBall.z * 3.1);
+            ball.kick(_kickVel, undefined, this.team, this.id);
+            sound.playBounce(3.2);
+          } else {
+            // Whiffed lunge at distant ball -> short recovery slowdown
+            this.tackleMissRecoveryTimer = 0.34;
+            this.velocity.multiplyScalar(0.6);
+          }
         }
       }
     }
@@ -1084,6 +1210,9 @@ export class StickmanPlayer {
     );
     stepRes.tackleAttempted = stepRes.tackleAttempted || result.tackleAttempted;
     stepRes.skillMoveTriggered = stepRes.skillMoveTriggered || result.skillMoveTriggered;
+    if (result.standingTackleFouledVictim) {
+      stepRes.standingTackleFouledVictim = result.standingTackleFouledVictim;
+    }
 
     this.updateBallTrackingAndTurning(dt, ball.position);
     this.updateProceduralAnimation(dt, isSprinting);
@@ -1104,7 +1233,8 @@ export class StickmanPlayer {
     sound: SoundFX,
     allowDribbleMagnet = true,
     jockeying = false,
-    opponentPossessesBall = false
+    opponentPossessesBall = false,
+    opponents: StickmanPlayer[] = []
   ): void {
     if (this.hasRedCard) {
       this.hasBallPossession = false;
@@ -1124,6 +1254,9 @@ export class StickmanPlayer {
     if (this.jumpTimer > 0) this.jumpTimer = Math.max(0, this.jumpTimer - dt);
     if (this.standingTackleTimer > 0) this.standingTackleTimer = Math.max(0, this.standingTackleTimer - dt);
     if (this.gkThrowTimer > 0) this.gkThrowTimer = Math.max(0, this.gkThrowTimer - dt);
+    if (this.throwInTimer > 0) this.throwInTimer = Math.max(0, this.throwInTimer - dt);
+    if (this.tackleMissRecoveryTimer > 0) this.tackleMissRecoveryTimer = Math.max(0, this.tackleMissRecoveryTimer - dt);
+    if (this.dispossessStaggerTimer > 0) this.dispossessStaggerTimer = Math.max(0, this.dispossessStaggerTimer - dt);
 
     if (this.slideRecoveryTimer > 0) {
       this.slideRecoveryTimer = Math.max(0, this.slideRecoveryTimer - dt);
@@ -1180,18 +1313,22 @@ export class StickmanPlayer {
       this.hasAimTarget = false;
     }
 
-    this.poseMode =
-      this.standingTackleTimer > 0
-        ? this.standingTackleIsIntercept
-          ? 'intercept_lunge'
-          : 'standing_tackle'
-        : this.gkThrowTimer > 0
-          ? 'gk_throw'
-          : this.jumpTimer > 0
-            ? this.role === 'GK'
-              ? 'gk_high_claim'
-              : 'aerial_jump'
-            : 'normal';
+    if (this.poseMode !== 'throw_in_hold') {
+      this.poseMode =
+        this.throwInTimer > 0
+          ? 'throw_in_throw'
+          : this.standingTackleTimer > 0
+            ? this.standingTackleIsIntercept
+              ? 'intercept_lunge'
+              : 'standing_tackle'
+            : this.gkThrowTimer > 0
+              ? 'gk_throw'
+              : this.jumpTimer > 0
+                ? this.role === 'GK'
+                  ? 'gk_high_claim'
+                  : 'aerial_jump'
+                : 'normal';
+    }
     let isSprinting = false;
 
     if (this.isDiving) {
@@ -1210,7 +1347,7 @@ export class StickmanPlayer {
       allowDribbleMagnet,
       false,
       undefined,
-      [],
+      opponents,
       opponentPossessesBall
     );
 
@@ -1283,14 +1420,24 @@ export class StickmanPlayer {
 
     _toBall.subVectors(ball.position, this.position);
     const flatDist = Math.hypot(_toBall.x, _toBall.z);
-    // AI-Assisted First-Touch Trap Window (1.38m cushion zone for incoming passes) & controlled dribble reach
-    const incomingPassTrap =
+    const fwdX = Math.sin(this.facingYaw);
+    const fwdZ = Math.cos(this.facingYaw);
+    const rightX = -fwdZ;
+    const rightZ = fwdX;
+
+    // Directional Reception Envelope:
+    // Prevents magnetic behind-the-back grabs while giving a realistic foot-reach cushion in front of the receiver
+    const ballFrontDot = flatDist > 0.05 ? (_toBall.x * fwdX + _toBall.z * fwdZ) / flatDist : 1.0;
+    const isIncomingTeammatePass =
       !this.wasInPossession &&
-      flatDist <= 1.38 &&
       ball.lastTouchTeam === this.team &&
-      ball.lastTouchPlayerId !== this.id;
-    const controlRadius = incomingPassTrap ? 1.38 : faceUpCloseControl ? 1.15 : isSprinting ? 1.24 : 1.14;
-    const trappableHeight = ball.velocity.y <= 3.2 ? 1.65 : 1.05;
+      ball.lastTouchPlayerId !== this.id &&
+      (ball.activePassTimer > 0 || ball.lastShotTeam === null);
+    const frontReachBonus = ballFrontDot > 0.15 ? 0.14 : ballFrontDot < -0.35 ? -0.14 : 0;
+    const incomingPassRadius = THREE.MathUtils.clamp(1.1 + frontReachBonus, 0.96, 1.24);
+    const baseControlRadius = faceUpCloseControl ? 1.1 : isSprinting ? 1.18 : 1.1;
+    const controlRadius = isIncomingTeammatePass ? incomingPassRadius : baseControlRadius;
+    const trappableHeight = ball.velocity.y <= 3.2 ? 1.55 : 1.02;
     const rawInZone =
       enabled &&
       !this.hasRedCard &&
@@ -1303,14 +1450,14 @@ export class StickmanPlayer {
       this.dribbleTouchCooldown <= 0;
 
     if (rawInZone) {
-      this.possessionGraceTimer = 0.24;
+      this.possessionGraceTimer = 0.22;
       this.hasBallPossession = true;
     } else if (
       this.possessionGraceTimer > 0 &&
       enabled &&
       !this.hasRedCard &&
-      flatDist < 1.48 &&
-      ball.position.y < 1.55 &&
+      flatDist < 1.38 &&
+      ball.position.y < 1.48 &&
       !ball.goalScoredLock &&
       !ball.outOfBoundsLock &&
       !this.isTackling &&
@@ -1330,11 +1477,10 @@ export class StickmanPlayer {
     this.wasInPossession = true;
     ball.lastTouchTeam = this.team;
     ball.lastTouchPlayerId = this.id;
+    if (isFirstTouch) {
+      ball.clearActivePass();
+    }
 
-    const fwdX = Math.sin(this.facingYaw);
-    const fwdZ = Math.cos(this.facingYaw);
-    const rightX = -fwdZ;
-    const rightZ = fwdX;
     const ballCtrlNorm = THREE.MathUtils.clamp((this.impactStats.ballControl - 55) / 44, 0, 1);
     const dribbleNorm = THREE.MathUtils.clamp((this.impactStats.dribbling - 55) / 44, 0, 1);
     const controlSkill = ballCtrlNorm * 0.6 + dribbleNorm * 0.4;
@@ -1358,31 +1504,96 @@ export class StickmanPlayer {
       }
     }
 
-    // Silky, Non-Laggy First-Touch Cushioning (continuous velocity blend into stride, never teleporting ball)
+    const playerSpeed = Math.hypot(this.velocity.x, this.velocity.z);
+    const inputLenEarly = inputDir ? Math.hypot(inputDir.x, inputDir.z) : 0;
+
+    // Context-Aware First-Touch Reception (depends on relative incoming speed, player movement, BallControl & pressure):
+    // - Stationary receiver absorbing a fast pass: soft foot-trap cushioning deadening ball into control pocket (no violent bounce)
+    // - Running receiver meeting a pass/through ball: smooth directional touch into stride/inputDir without losing momentum!
     const incomingSpeed = Math.hypot(ball.velocity.x, ball.velocity.z);
-    const wasAirborne = ball.position.y > ball.radius + 0.14;
-    if (wasAirborne) {
-      ball.velocity.y = Math.min(0, ball.velocity.y * 0.14);
-      const airDamp = 0.22 + (1 - ballCtrlNorm) * 0.16;
+    const relSpeed = Math.hypot(ball.velocity.x - this.velocity.x, ball.velocity.z - this.velocity.z);
+    const wasAirborne = ball.position.y > ball.radius + 0.16;
+
+    if (wasAirborne && isFirstTouch) {
+      const airSettle = THREE.MathUtils.clamp(0.14 + (1 - ballCtrlNorm) * 0.14 + (isSprinting ? 0.08 : 0), 0.12, 0.36);
+      const targetDirX =
+        inputLenEarly > 0.14 ? inputDir!.x / inputLenEarly : playerSpeed > 0.8 ? this.velocity.x / playerSpeed : fwdX;
+      const targetDirZ =
+        inputLenEarly > 0.14 ? inputDir!.z / inputLenEarly : playerSpeed > 0.8 ? this.velocity.z / playerSpeed : fwdZ;
+      const carrySpd = playerSpeed > 1.0 ? Math.max(playerSpeed * 1.04, 2.2) : 0.9;
+      ball.velocity.y = Math.min(0, ball.velocity.y * 0.12);
+      ball.velocity.x = ball.velocity.x * airSettle + targetDirX * carrySpd * (1 - airSettle);
+      ball.velocity.z = ball.velocity.z * airSettle + targetDirZ * carrySpd * (1 - airSettle);
+      ball.spin.multiplyScalar(0.25);
+      sound.playBounce(1.5);
+    } else if (wasAirborne) {
+      ball.velocity.y = Math.min(0, ball.velocity.y * 0.16);
+      const airDamp = 0.22 + (1 - ballCtrlNorm) * 0.14;
       ball.velocity.x = ball.velocity.x * airDamp + this.velocity.x * (1 - airDamp);
       ball.velocity.z = ball.velocity.z * airDamp + this.velocity.z * (1 - airDamp);
-      if (isFirstTouch) {
-        sound.playBounce(1.5);
+    } else if (isFirstTouch && incomingSpeed > 2.4) {
+      const speedStress = THREE.MathUtils.clamp((relSpeed - 6.0) / 11.0, 0, 1);
+      const pressureFactor = nearestOppDist < 2.5 ? (1 - nearestOppDist / 2.5) * 0.14 : 0;
+      const sprintFactor = isSprinting ? 0.09 : 0;
+      const escapePush = nearestOppDist < 2.6 && (nearestOppDirX !== 0 || nearestOppDirZ !== 0) ? 0.85 : 0;
+
+      // Determine desired first-touch exit direction (user live input > current running stride > facing forward)
+      let exitDirX = fwdX;
+      let exitDirZ = fwdZ;
+      if (inputLenEarly > 0.14) {
+        exitDirX = inputDir!.x / inputLenEarly;
+        exitDirZ = inputDir!.z / inputLenEarly;
+      } else if (playerSpeed > 1.1) {
+        exitDirX = this.velocity.x / playerSpeed;
+        exitDirZ = this.velocity.z / playerSpeed;
       }
-    } else if (isFirstTouch && incomingSpeed > 3.6) {
-      const pressureFactor = nearestOppDist < 2.2 ? 0.12 : 0;
-      const sprintFactor = isSprinting ? 0.12 : 0;
-      const cushionBlend = THREE.MathUtils.clamp(0.16 + (1 - ballCtrlNorm) * 0.18 + sprintFactor + pressureFactor, 0.14, 0.48);
-      // Carry touch cleanly into player's intended movement stride (zero stutter or teleport!)
-      const strideLeadX = this.velocity.x * (isSprinting ? 1.08 : 1.02);
-      const strideLeadZ = this.velocity.z * (isSprinting ? 1.08 : 1.02);
-      ball.velocity.x = ball.velocity.x * cushionBlend + strideLeadX * (1 - cushionBlend);
-      ball.velocity.z = ball.velocity.z * cushionBlend + strideLeadZ * (1 - cushionBlend);
+
+      if (playerSpeed < 1.25 && inputLenEarly <= 0.16) {
+        // STATIONARY RECEPTION: absorb fast driven passes smoothly into control pocket (0.45–0.72m ahead)
+        const pocketX = this.position.x + fwdX * 0.48 - nearestOppDirX * (escapePush * 0.28);
+        const pocketZ = this.position.z + fwdZ * 0.48 - nearestOppDirZ * (escapePush * 0.28);
+        // Residual carry scales with relative ball speed, BallControl & pressure (capped so it NEVER ricochets away!)
+        const carryFrac = THREE.MathUtils.clamp(
+          0.08 + (1 - ballCtrlNorm) * 0.12 + speedStress * 0.11 + pressureFactor,
+          0.08,
+          0.32
+        );
+        const rawX = ball.velocity.x * carryFrac + (pocketX - ball.position.x) * 2.8;
+        const rawZ = ball.velocity.z * carryFrac + (pocketZ - ball.position.z) * 2.8;
+        const maxSettleSpd = THREE.MathUtils.lerp(2.2, 3.8, speedStress * 0.65 + (1 - ballCtrlNorm) * 0.35);
+        const rLen = Math.hypot(rawX, rawZ);
+        if (rLen > maxSettleSpd) {
+          ball.velocity.x = (rawX / rLen) * maxSettleSpd;
+          ball.velocity.z = (rawZ / rLen) * maxSettleSpd;
+        } else {
+          ball.velocity.x = rawX;
+          ball.velocity.z = rawZ;
+        }
+      } else {
+        // RUNNING / TURNING RECEPTION: smooth touch in stride!
+        // Measure how sharply the player is redirecting relative to ball momentum (0 = same direction in stride, 1 = sharp cut)
+        const inNx = ball.velocity.x / incomingSpeed;
+        const inNz = ball.velocity.z / incomingSpeed;
+        const redirectAwkward = THREE.MathUtils.clamp((1 - (inNx * exitDirX + inNz * exitDirZ)) * 0.5, 0, 1);
+        const residualFrac = THREE.MathUtils.clamp(
+          0.1 + (1 - ballCtrlNorm) * 0.13 + speedStress * 0.1 + redirectAwkward * 0.08 + sprintFactor + pressureFactor,
+          0.1,
+          0.38
+        );
+        const strideCarrySpd = Math.max(
+          playerSpeed * (isSprinting ? 1.12 : 1.05),
+          inputLenEarly > 0.16 ? 2.6 : 1.8
+        );
+        const desiredVx = exitDirX * strideCarrySpd - nearestOppDirX * escapePush;
+        const desiredVz = exitDirZ * strideCarrySpd - nearestOppDirZ * escapePush;
+        ball.velocity.x = ball.velocity.x * residualFrac + desiredVx * (1 - residualFrac);
+        ball.velocity.z = ball.velocity.z * residualFrac + desiredVz * (1 - residualFrac);
+      }
       ball.velocity.y = 0;
+      ball.spin.multiplyScalar(0.3);
       sound.playBounce(1.3);
     }
 
-    const playerSpeed = Math.hypot(this.velocity.x, this.velocity.z);
     const speedRatio = THREE.MathUtils.clamp(playerSpeed / Math.max(4.5, this.baseRunSpeed * this.sprintMultiplier), 0, 1);
 
     // Context-Aware Shielding & Pull-Back Control:
@@ -1707,13 +1918,20 @@ export class StickmanPlayer {
     const activeSprintMult = this.hasBallPossession
       ? this.dribbleSprintSpeed / this.baseRunSpeed
       : this.sprintMultiplier;
-    const struggleDip = this.cutRecoveryTimer > 0 ? 0.78 : 1.0;
+    const struggleDip =
+      this.tackleMissRecoveryTimer > 0
+        ? 0.56
+        : this.dispossessStaggerTimer > 0
+          ? 0.72
+          : this.cutRecoveryTimer > 0
+            ? 0.78
+            : 1.0;
     const maxSpeed =
       baseDesired *
       speedScale *
       sprintStatScale *
       struggleDip *
-      (isSprinting ? activeSprintMult : 1.0);
+      (isSprinting && this.tackleMissRecoveryTimer <= 0 ? activeSprintMult : 1.0);
     const chargeSpeedFactor = this.isChargingShot ? 0.85 : 1.0;
 
     if (hasMoveInput) {
@@ -1919,7 +2137,11 @@ export class StickmanPlayer {
       const nz = dz / dist;
       const g = Math.abs(ball.gravityAccel);
 
-      this.triggerKickAnim();
+      if (setPieceType === 'Throw-in') {
+        this.triggerThrowInAnim();
+      } else {
+        this.triggerKickAnim();
+      }
       this.facingYaw = Math.atan2(nx, nz);
 
       if (setPieceType === 'Corner Kick') {
@@ -1932,12 +2154,14 @@ export class StickmanPlayer {
         _kickSpin.set(0, -cornerSign * 8.2 * curveStatScale, 0);
         ball.kick(_kickVel, _kickSpin, this.team, this.id);
       } else if (setPieceType === 'Throw-in') {
-        // Accurate low-arc chest-height throw-in (controlled pace) directly to teammate's feet
-        const longThrowBonus = this.impactStats.longThrow ? 1.12 : 1.0;
-        const horizSpeed = THREE.MathUtils.clamp(THREE.MathUtils.lerp(7.6, 10.6, power) * longThrowBonus, 7.2, 11.4);
-        const flightTime = THREE.MathUtils.clamp(dist / horizSpeed, 0.42, 1.12);
-        const loftVy = THREE.MathUtils.clamp(0.5 * g * flightTime - 1.3 / flightTime, 1.1, 3.0);
-        ball.position.y = 1.52;
+        // Authentic two-handed overhead throw-in released cleanly from overhead hand height (1.88m)
+        const longThrowBonus = this.impactStats.longThrow ? 1.14 : 1.0;
+        const horizSpeed = THREE.MathUtils.clamp(THREE.MathUtils.lerp(7.8, 11.4, power) * longThrowBonus, 7.4, 12.2);
+        const flightTime = THREE.MathUtils.clamp(dist / horizSpeed, 0.42, 1.24);
+        const releaseY = 1.88;
+        const targetRecvY = 0.55;
+        const loftVy = THREE.MathUtils.clamp((targetRecvY - releaseY + 0.5 * g * flightTime * flightTime) / flightTime, 0.8, 3.8);
+        ball.position.set(this.position.x + nx * 0.35, releaseY, this.position.z + nz * 0.35);
         _kickVel.set(nx * horizSpeed, loftVy, nz * horizSpeed);
         ball.kick(_kickVel, undefined, this.team, this.id);
       } else {
@@ -2188,7 +2412,8 @@ export class StickmanPlayer {
       power,
       passKind,
       wf.powerScale,
-      opponents
+      opponents,
+      wf.angleErrorRad
     );
 
     this.facingYaw = Math.atan2(passSol.direction.x, passSol.direction.z);
@@ -2198,6 +2423,16 @@ export class StickmanPlayer {
     const anyLob = isLob || !!passSol.isLobAuto;
     _kickSpin.set(0, -steerRight * 3.2 * curveStatScale, anyLob ? -4.0 * crossStatScale : 0);
     ball.kick(passSol.velocity, _kickSpin, this.team, this.id);
+    const targetX = passSol.targetPoint?.x ?? ball.position.x + passSol.direction.x * 12;
+    const targetZ = passSol.targetPoint?.z ?? ball.position.z + passSol.direction.z * 12;
+    ball.markPassInFlight(
+      this.team,
+      passSol.receiver?.id ?? null,
+      targetX,
+      targetZ,
+      false,
+      Math.max(1.2, (passSol.flightTime ?? 1.0) + 0.55)
+    );
     this.dribbleTouchCooldown = 0.34;
     this.possessionGraceTimer = 0;
     if (isOneTwo) {
@@ -2247,7 +2482,8 @@ export class StickmanPlayer {
       throughKind,
       homeAttacksNorth,
       wf.powerScale,
-      opponents
+      opponents,
+      wf.angleErrorRad
     );
 
     this.facingYaw = Math.atan2(thruSol.direction.x, thruSol.direction.z);
@@ -2258,6 +2494,16 @@ export class StickmanPlayer {
     const backspinZ = throughKind === 'lob' ? -5.2 : 0;
     _kickSpin.set(0, -steerRight * 4.2 * curveStatScale, backspinZ);
     ball.kick(thruSol.velocity, _kickSpin, this.team, this.id);
+    const targetX = thruSol.targetPoint?.x ?? ball.position.x + thruSol.direction.x * 16;
+    const targetZ = thruSol.targetPoint?.z ?? ball.position.z + thruSol.direction.z * 16;
+    ball.markPassInFlight(
+      this.team,
+      thruSol.receiver?.id ?? null,
+      targetX,
+      targetZ,
+      true,
+      Math.max(1.45, (thruSol.flightTime ?? 1.2) + 0.65)
+    );
     this.dribbleTouchCooldown = 0.36;
     this.possessionGraceTimer = 0;
     result.passAttempted = true;
@@ -2279,6 +2525,16 @@ export class StickmanPlayer {
     this.facingYaw = Math.atan2(passSol.direction.x, passSol.direction.z);
     _kickSpin.set(0, 0, passSol.isLobAuto ? -4.2 : 0);
     ball.kick(passSol.velocity, _kickSpin, this.team, this.id);
+    const targetX = passSol.targetPoint?.x ?? targetTeammate.position.x;
+    const targetZ = passSol.targetPoint?.z ?? targetTeammate.position.z;
+    ball.markPassInFlight(
+      this.team,
+      targetTeammate.id,
+      targetX,
+      targetZ,
+      false,
+      Math.max(1.2, (passSol.flightTime ?? 1.0) + 0.55)
+    );
     this.dribbleTouchCooldown = 0.34;
     this.possessionGraceTimer = 0;
     this.hasBallPossession = false;
@@ -2320,6 +2576,16 @@ export class StickmanPlayer {
     this.facingYaw = Math.atan2(thruSol.direction.x, thruSol.direction.z);
     _kickSpin.set(0, 0, thruSol.isLobAuto ? -4.5 : 0);
     ball.kick(thruSol.velocity, _kickSpin, this.team, this.id);
+    const targetX = thruSol.targetPoint?.x ?? tapWorldPos.x;
+    const targetZ = thruSol.targetPoint?.z ?? tapWorldPos.z;
+    ball.markPassInFlight(
+      this.team,
+      thruSol.receiver?.id ?? null,
+      targetX,
+      targetZ,
+      true,
+      Math.max(1.45, (thruSol.flightTime ?? 1.2) + 0.65)
+    );
     this.dribbleTouchCooldown = 0.36;
     this.possessionGraceTimer = 0;
     this.hasBallPossession = false;
@@ -2491,6 +2757,41 @@ export class StickmanPlayer {
       rShoulderZ = -(0.28 + 0.48 * reachArc);
       lElbowX = -0.58;
       rElbowX = -0.58;
+    } else if (this.poseMode === 'throw_in_hold') {
+      // Law 15 Two-Handed Overhead Throw-In Ready Pose: both feet planted, arms raised holding ball behind/above head
+      const breathe = Math.sin(this.idleTime * 2.8) * 0.03;
+      pelvisY = 0.93;
+      torsoPitch = -0.16 + breathe;
+      torsoTwist = 0;
+      lHipX = -0.18;
+      rHipX = 0.2;
+      lKneeX = 0.22;
+      rKneeX = 0.24;
+      lShoulderX = -2.82;
+      rShoulderX = -2.82;
+      lShoulderZ = -0.22;
+      rShoulderZ = 0.22;
+      lElbowX = -0.68;
+      rElbowX = -0.68;
+    } else if (this.poseMode === 'throw_in_throw') {
+      // Smooth Two-Handed Overhead Throw-In Launch & Athletic Follow-Through
+      const p = 1 - THREE.MathUtils.clamp(this.throwInTimer / this.throwInDuration, 0, 1);
+      const cock = p < 0.25 ? p / 0.25 : 1;
+      const fling = p >= 0.25 ? THREE.MathUtils.clamp((p - 0.25) / 0.45, 0, 1) : 0;
+      const settle = p >= 0.7 ? (p - 0.7) / 0.3 : 0;
+      pelvisY = 0.93 - Math.sin(fling * Math.PI) * 0.05;
+      torsoPitch = THREE.MathUtils.lerp(-0.24 * cock, 0.28, fling) * (1 - settle * 0.45);
+      torsoTwist = 0;
+      lHipX = THREE.MathUtils.lerp(-0.22, -0.34, fling);
+      rHipX = THREE.MathUtils.lerp(0.22, 0.34, fling);
+      lKneeX = 0.26;
+      rKneeX = 0.26;
+      lShoulderX = THREE.MathUtils.lerp(-2.95, -0.52, fling);
+      rShoulderX = THREE.MathUtils.lerp(-2.95, -0.52, fling);
+      lShoulderZ = -0.18;
+      rShoulderZ = 0.18;
+      lElbowX = THREE.MathUtils.lerp(-0.75, -0.15, fling);
+      rElbowX = THREE.MathUtils.lerp(-0.75, -0.15, fling);
     } else if (this.poseMode === 'gk_throw') {
       // Authentic Goalkeeper Throw Animation (Overarm sling throw OR smooth underarm ground bowl)
       const p = 1 - THREE.MathUtils.clamp(this.gkThrowTimer / this.gkThrowDuration, 0, 1);

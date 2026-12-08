@@ -1062,7 +1062,11 @@ export class GameEngine {
           callbacks,
           this.setPieceManager.targetPoint
         );
-        this.ball.update(dt, this.pitch, this.sound, () => {});
+        if (evt.type === 'Throw-in' && !kickedOff) {
+          this.ball.commitVisuals();
+        } else {
+          this.ball.update(dt, this.pitch, this.sound, () => {});
+        }
         this.pitch.update(dt);
         this.cameraCtrl.update(dt, this.ball, this.teams.activeUserPlayer, this.teams.homeAttacksNorth);
         this.renderRadarFrame();
@@ -1082,7 +1086,11 @@ export class GameEngine {
         if (takerReady) {
           this.stateMachine.phaseTimer -= dt;
         }
-        this.ball.update(dt, this.pitch, this.sound, () => {});
+        if (evt.type === 'Throw-in') {
+          this.ball.commitVisuals();
+        } else {
+          this.ball.update(dt, this.pitch, this.sound, () => {});
+        }
         this.pitch.update(dt);
         this.cameraCtrl.update(dt, this.ball, this.teams.activeUserPlayer, this.teams.homeAttacksNorth);
         this.renderRadarFrame();
@@ -1252,7 +1260,7 @@ export class GameEngine {
       isPlaying: true,
     });
 
-    this.referee.update(simDt, this.ball.position, true);
+    this.referee.update(simDt, this.ball.position, true, this.ball.velocity, this.allPlayers);
     this.pitch.update(dt, this.ball.position);
     this.cameraCtrl.update(dt, this.ball, this.teams.activeUserPlayer, this.teams.homeAttacksNorth);
     this.renderRadarFrame();
@@ -1324,6 +1332,7 @@ export class GameEngine {
 
     this.rulesEngine.clearAdvantage();
     this.rulesEngine.clearOffside();
+    this.statsTracker.cancelPendingPass();
     this.input.clearCharge();
     this.input.clearBufferedKicks();
 
@@ -1406,6 +1415,7 @@ export class GameEngine {
 
   private handleOutOfBoundsEvent(oob: OutOfBoundsEvent): void {
     this.rulesEngine.clearOffside();
+    this.statsTracker.cancelPendingPass();
     this.input.clearCharge();
     this.input.clearBufferedKicks();
     this.matchClock.addStoppageEvent(0.45);
@@ -1471,6 +1481,7 @@ export class GameEngine {
   }
 
   private handleFoulIncident(offender: StickmanPlayer, victimPos: THREE.Vector3, inPenaltyArea: boolean): void {
+    this.statsTracker.cancelPendingPass();
     const awardedTo: TeamSide = offender.team === 'home' ? 'away' : 'home';
     let card: 'Y' | 'R' | null = null;
     if (offender.hasYellowCard) {

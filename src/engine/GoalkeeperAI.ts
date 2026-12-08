@@ -259,31 +259,35 @@ export class GoalkeeperAI {
       return;
     }
 
-    // 2. Save & Smother Catch Physics (Standing Catch, High-Claim Jump Catch, Hands-First Dive, 1v1 Smother)
+    // 2. Save & Smother Catch Physics (Anatomically Believable Reach + Realistic Catch vs. Parry)
     if (this.saveCooldown <= 0 && !ball.goalScoredLock && !ball.outOfBoundsLock) {
       const reflexNorm = THREE.MathUtils.clamp((this.player.impactStats.reflexes - 60) / 39, 0, 1);
       const handlingNorm = THREE.MathUtils.clamp((this.player.impactStats.handling - 60) / 39, 0, 1);
       const isLeaping = this.player.poseMode === 'gk_high_claim';
       const isCharging = this.state === 'charging' || this.rushTimer > 0;
-      const heightBonus = (this.player.impactStats.heightMeters - 1.85) * 0.55;
+      const heightBonus = THREE.MathUtils.clamp((this.player.impactStats.heightMeters - 1.85) * 0.45, -0.08, 0.1);
 
       let withinReach = false;
+      let isEdgeTip = false;
       if (this.player.isDiving) {
-        // Check live outstretched gloved hands & upper chest world-space positions (hands-first!)
+        // Check live outstretched gloved hands & upper chest world-space positions (realistic glove radius)
         this.player.getGloveWorldCenter(_glovePos);
         this.player.getUpperChestWorldCenter(_chestPos);
         const gloveDist = ball.position.distanceTo(_glovePos);
         const chestDist = ball.position.distanceTo(_chestPos);
-        const diveReach = 0.78 + reflexNorm * 0.22;
-        withinReach = gloveDist <= diveReach || chestDist <= 0.72;
+        const diveReach = 0.52 + reflexNorm * 0.13;
+        withinReach = gloveDist <= diveReach || chestDist <= 0.48;
+        isEdgeTip = gloveDist > diveReach * 0.72 && chestDist > 0.48;
       } else {
-        const reachRadius = (isLeaping ? 1.15 : isCharging ? 1.18 : 0.96) + reflexNorm * 0.14;
+        const reachRadius = (isLeaping ? 0.84 : isCharging ? 0.92 : 0.76) + reflexNorm * 0.1;
         const horizDist = Math.hypot(
           ball.position.x - this.player.position.x,
           ball.position.z - this.player.position.z
         );
-        const gkTopY = (isLeaping ? 2.95 : 2.18) + heightBonus;
+        // Never allow goalkeeper to catch balls flying above the 2.44m crossbar
+        const gkTopY = Math.min(2.42, (isLeaping ? 2.34 : 2.02) + heightBonus);
         withinReach = horizDist <= reachRadius && ball.position.y <= gkTopY;
+        isEdgeTip = horizDist > reachRadius * 0.78 || ball.position.y > gkTopY - 0.24;
       }
 
       if (withinReach) {
@@ -293,13 +297,13 @@ export class GoalkeeperAI {
         if (headingTowardOwnGoal || ballSpeed > 4.5 || this.player.isDiving || isLeaping || isCharging) {
           const wasDiving = this.player.isDiving;
           this.player.isDiving = false;
-          const isRocketShot = ballSpeed > 23.0;
-          const catchThreshold = Math.min(23.5, 17.5 + handlingNorm * 6.0);
+          const isHardShot = ballSpeed > 18.8 || (wasDiving && ballSpeed > 15.6);
+          const catchThreshold = 15.2 + handlingNorm * 3.4;
 
-          if (!isRocketShot && ballSpeed < catchThreshold && ball.position.y < 2.65) {
-            // Clean Catch or 1v1 Smother -> enter Protected Unstealable Holding State & smoothly stand up!
+          if (!isHardShot && !isEdgeTip && ballSpeed < catchThreshold && ball.position.y < 2.2) {
+            // Clean Catch or 1v1 Smother -> enter Protected Unstealable Holding State & smoothly stand up
             this.state = 'holding';
-            this.holdTimer = this.player.team === 'home' ? 6.0 : 1.35;
+            this.holdTimer = this.player.team === 'home' ? 5.5 : 1.15;
             this.rushTimer = 0;
             this.player.poseMode = 'gk_holding';
             if (wasDiving) {
@@ -316,38 +320,39 @@ export class GoalkeeperAI {
             onSave?.(this.player);
             return;
           } else {
-            // Rocket shot or high fingertip tip: crisp glove deflection safely wide or over the bar with spin!
-            const safeWideParry = Math.random() < 0.58 + handlingNorm * 0.36;
+            // Hard shot, full-stretch dive, or fingertip tip: crisp glove deflection wide, over bar, or rebound!
+            const safeWideParry = Math.random() < 0.52 + handlingNorm * 0.34;
             const sideSign = ball.position.x >= this.player.position.x ? 1 : -1;
-            if (isLeaping && ball.position.y > 2.05) {
-              // Fingertip tip over the crossbar for a Corner Kick!
+            if ((isLeaping || isEdgeTip) && ball.position.y > 1.98) {
+              // Fingertip tip over the crossbar for a Corner Kick
               _kickVel.set(
-                ball.velocity.x * 0.25 + sideSign * 4.4,
-                7.0 + Math.random() * 1.6,
-                -this.inwardSign * (3.8 + ballSpeed * 0.08)
+                ball.velocity.x * 0.22 + sideSign * 4.0,
+                6.4 + Math.random() * 1.5,
+                -this.inwardSign * (3.6 + ballSpeed * 0.08)
               );
               _parrySpin.set(sideSign * 6.5, sideSign * 14.0, -this.inwardSign * 8.0);
             } else if (safeWideParry) {
-              // Crisp outward glove parry wide of the post
+              // Outward glove parry wide of the post
               _kickVel.set(
-                sideSign * (10.5 + ballSpeed * 0.18),
-                4.1 + Math.random() * 1.6,
-                this.inwardSign * (3.8 + Math.random() * 2.2)
+                sideSign * (9.2 + ballSpeed * 0.16),
+                3.6 + Math.random() * 1.4,
+                this.inwardSign * (3.6 + Math.random() * 2.0)
               );
-              _parrySpin.set(0, -sideSign * 16.0, sideSign * 5.0);
+              _parrySpin.set(0, -sideSign * 15.0, sideSign * 5.0);
             } else {
+              // Live rebound back into the danger area for follow-up tap-ins
               _kickVel.set(
-                sideSign * (3.2 + Math.random() * 2.8),
-                2.5 + Math.random() * 1.2,
-                this.inwardSign * (6.0 + ballSpeed * 0.12)
+                sideSign * (2.6 + Math.random() * 2.4),
+                2.1 + Math.random() * 1.0,
+                this.inwardSign * (5.2 + ballSpeed * 0.1)
               );
-              _parrySpin.set(0, -sideSign * 10.0, 0);
+              _parrySpin.set(0, -sideSign * 9.0, 0);
             }
             ball.kick(_kickVel, _parrySpin, this.player.team, this.player.id);
             this.state = 'positioning';
-            this.saveCooldown = 0.45;
+            this.saveCooldown = 0.5;
             this.rushTimer = 0;
-            this.player.triggerReactionPose('gk_fist_pump', 1.15);
+            this.player.triggerReactionPose('gk_fist_pump', 0.95);
             sound.playKick(0.72);
             onSave?.(this.player);
           }
@@ -355,7 +360,7 @@ export class GoalkeeperAI {
       }
     }
 
-    // 3. Ballistic Trajectory-Predictive Action Selection (Vertical Jump 1.6–2.9m vs Diagonal Dive)
+    // 3. Ballistic Trajectory-Predictive Action Selection (Vertical Jump vs Diagonal Dive)
     if (this.player.isDiving) {
       this.state = 'diving';
       this.player.updateAI(dt, _moveDir.set(0, 0, 0), false, 1.0, this.baseYaw, ball, sound, false, false);
@@ -394,44 +399,55 @@ export class GoalkeeperAI {
         this.state = 'positioning';
       } else {
         this.diveTargetX = THREE.MathUtils.clamp(_predGoalPos.x, -(halfGoalW - 0.1), halfGoalW - 0.1);
-        this.diveTargetY = THREE.MathUtils.clamp(_predGoalPos.y, 0.25, 2.75);
+        this.diveTargetY = THREE.MathUtils.clamp(_predGoalPos.y, 0.25, goalH + 0.08);
 
         if (this.state !== 'reacting' || ball.lastShotId !== this.lastReactedShotId) {
           this.state = 'reacting';
           this.lastReactedShotId = ball.lastShotId;
           const reflexNorm = THREE.MathUtils.clamp((this.player.impactStats.reflexes - 65) / 34, 0, 1);
-          // Realistic post-shot human reflex window (110ms–230ms strictly AFTER shot trigger!)
-          // High-quality disguised finishes slightly increase reaction read time.
-          const baseReflex = THREE.MathUtils.clamp(profile.gkReactionDelay * 0.85, 0.115, 0.22);
-          const disguiseDelay = THREE.MathUtils.clamp((ball.lastShotSuccessProb - 0.45) * 0.06, 0, 0.035);
-          this.reactionTimer = Math.max(0.105, baseReflex - reflexNorm * 0.042 + disguiseDelay);
+          const shotDist = Math.hypot(
+            ball.position.x - this.player.position.x,
+            ball.position.z - this.player.position.z
+          );
+          // Realistic human post-shot reflex window (155ms–310ms strictly AFTER shot trigger!)
+          // Disguised high-quality finishes & close-range strikes give less read time.
+          const baseReflex = THREE.MathUtils.clamp(profile.gkReactionDelay * 1.18, 0.165, 0.295);
+          const disguiseDelay = THREE.MathUtils.clamp((ball.lastShotSuccessProb - 0.38) * 0.095, 0, 0.06);
+          const closeRangePenalty = shotDist < 11.0 ? 0.025 : 0;
+          this.reactionTimer = Math.max(0.155, baseReflex - reflexNorm * 0.032 + disguiseDelay + closeRangePenalty);
         } else {
           this.reactionTimer = Math.max(0, this.reactionTimer - dt);
           const lateralDiff = this.diveTargetX - this.player.position.x;
           const absLateral = Math.abs(lateralDiff);
 
-          if (this.reactionTimer <= 0 && prediction.timeToGoal <= 0.86) {
+          if (this.reactionTimer <= 0 && prediction.timeToGoal <= 0.82) {
             const isRoutineStandingCatch =
-              absLateral < 0.72 && this.diveTargetY < 1.72 && ballSpeed < 19.0;
+              absLateral < 0.65 && this.diveTargetY < 1.68 && ballSpeed < 16.5;
 
             if (isRoutineStandingCatch) {
               // Step cleanly into line for standing catch now that reaction delay has elapsed
             } else if (
               this.diveTargetY >= 1.62 &&
-              this.diveTargetY <= goalH + 0.25 &&
-              absLateral <= 1.25
+              this.diveTargetY <= goalH + 0.15 &&
+              absLateral <= 1.05
             ) {
-              const jumpDur = THREE.MathUtils.clamp(prediction.timeToGoal * 1.4, 0.42, 0.62);
+              const jumpDur = THREE.MathUtils.clamp(prediction.timeToGoal * 1.35, 0.44, 0.62);
               this.player.triggerGoalkeeperJump(this.diveTargetY, jumpDur);
               this.state = 'positioning';
-            } else if (absLateral >= 0.72 || ballSpeed >= 19.0) {
-              const reflexSpeedBoost = 0.96 + (this.player.impactStats.reflexes / 99) * 0.16;
+            } else if (absLateral >= 0.65 || ballSpeed >= 16.5) {
+              const reflexSpeedBoost = 0.92 + (this.player.impactStats.reflexes / 99) * 0.14;
               const diveSign = absLateral < 0.15 ? (ball.velocity.x >= 0 ? 1 : -1) : Math.sign(lateralDiff);
               const diveLateral = Math.max(0.75, absLateral) * diveSign;
+              // Physically believable horizontal dive speed cap (7.6–10.2 m/s) so quality corner shots can score!
+              const maxHumanDiveSpeed = THREE.MathUtils.clamp(
+                profile.gkDiveSpeed * 0.78 * reflexSpeedBoost,
+                7.6,
+                10.2
+              );
               const neededSpeed = THREE.MathUtils.clamp(
-                Math.abs(diveLateral) / Math.max(0.22, prediction.timeToGoal * 0.86),
-                profile.gkDiveSpeed * 0.82,
-                profile.gkDiveSpeed * reflexSpeedBoost * 1.22
+                Math.abs(diveLateral) / Math.max(0.24, prediction.timeToGoal * 0.92),
+                6.2,
+                maxHumanDiveSpeed
               );
               this.player.triggerGoalkeeperDive(diveLateral, this.diveTargetY, neededSpeed);
               this.state = 'diving';
@@ -641,6 +657,9 @@ export class GoalkeeperAI {
     }
 
     ball.kick(_kickVel, undefined, this.player.team, this.player.id);
+    if (bestTarget) {
+      ball.markPassInFlight(this.player.team, bestTarget.id, bestTarget.position.x, bestTarget.position.z, false, 1.9);
+    }
     sound.playKick(0.76);
     return bestTarget;
   }
@@ -692,7 +711,6 @@ export class GoalkeeperAI {
       }
     }
 
-    const g = Math.abs(ball.gravityAccel);
     ball.isHeldByGK = false;
     ball.heldByGKTeam = null;
 
@@ -729,19 +747,16 @@ export class GoalkeeperAI {
       this.player.triggerGKThrowAnim(shouldLobThrow);
 
       if (shouldLobThrow) {
-        // Release cleanly from raised throwing hand height (1.76m) with exact parabolic arc landing softly at target's chest/feet
+        // Release cleanly from raised throwing hand height (1.76m) with air-drag-compensated parabolic arc
         const releaseY = 1.76;
         ball.position.set(this.player.position.x + nx * 0.45, releaseY, this.player.position.z + nz * 0.45);
-        const horizSpd = THREE.MathUtils.clamp(8.0 + dist * 0.24, 8.8, 13.0);
-        const flightT = THREE.MathUtils.clamp(dist / Math.max(8.0, horizSpd * 0.96), 0.62, 1.4);
-        const targetY = 0.52;
-        const lobVy = THREE.MathUtils.clamp((targetY - releaseY + 0.5 * g * flightT * flightT) / flightT, 3.6, 8.2);
-        _kickVel.set(nx * horizSpd, lobVy, nz * horizSpd);
+        const lob = PassingSystem.solveLobLaunch(nx, nz, dist, releaseY, 0.52, 0.96, 0.92);
+        _kickVel.copy(lob.velocity);
       } else {
-        // Underarm ground bowl: release low near turf (0.34m) and roll flat straight into teammate's feet!
+        // Underarm ground bowl: release low near turf (0.34m) using exact Ball.ts ground friction solver
         ball.position.set(this.player.position.x + nx * 0.48, 0.34, this.player.position.z + nz * 0.48);
-        const rollSpd = THREE.MathUtils.clamp(Math.sqrt(3.8 * 3.8 + 2 * 1.18 * dist), 7.8, 12.4);
-        _kickVel.set(nx * rollSpd, 0.04, nz * rollSpd);
+        const bowl = PassingSystem.solveGroundLaunch(dist, 3.8, 6.4, 13.4);
+        _kickVel.set(nx * bowl.launchSpeed, 0.03, nz * bowl.launchSpeed);
       }
     } else {
       const dx = aimDir ? aimDir.x : 0;
@@ -752,10 +767,13 @@ export class GoalkeeperAI {
       this.player.facingYaw = Math.atan2(nx, nz);
       this.player.triggerGKThrowAnim(false);
       ball.position.set(this.player.position.x + nx * 0.48, 0.34, this.player.position.z + nz * 0.48);
-      _kickVel.set(nx * 9.8, 0.05, nz * 9.8);
+      _kickVel.set(nx * 9.8, 0.03, nz * 9.8);
     }
 
     ball.kick(_kickVel, undefined, this.player.team, this.player.id);
+    if (bestTarget) {
+      ball.markPassInFlight(this.player.team, bestTarget.id, bestTarget.position.x, bestTarget.position.z, false, 1.75);
+    }
     sound.playBounce(2.8);
     return bestTarget;
   }

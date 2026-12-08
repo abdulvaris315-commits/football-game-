@@ -75,6 +75,8 @@ export type PlayerPoseMode =
   | 'standing_tackle'
   | 'intercept_lunge'
   | 'gk_throw'
+  | 'throw_in_hold'
+  | 'throw_in_throw'
   | 'skill_stun'
   | 'skill_fake_windup'
   | 'plant_pivot'

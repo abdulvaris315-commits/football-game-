@@ -1,6 +1,7 @@
 import * as THREE from 'three';
-import { PITCH_HALF_L, PITCH_HALF_W } from './Pitch';
+import { PENALTY_BOX_DEPTH, PENALTY_BOX_HALF_W, PITCH_HALF_L, PITCH_HALF_W } from './Pitch';
 import type { SoundFX, WhistleKind } from './SoundFX';
+import type { StickmanPlayer } from './StickmanPlayer';
 
 export type RefereeGesture =
   | 'idle'
@@ -292,9 +293,16 @@ export class RefereeEngine {
 
   /**
    * Steps the referee's 1.4s lock interval and smoothly animates gestures / open-play positioning.
+   * Actively steers clear of the ball trajectory, penalty boxes, and players so play is never obstructed.
    * Returns true on the exact frame the lock completes.
    */
-  public update(dt: number, ballPos: THREE.Vector3, isOpenPlay: boolean): boolean {
+  public update(
+    dt: number,
+    ballPos: THREE.Vector3,
+    isOpenPlay: boolean,
+    ballVel?: THREE.Vector3,
+    players?: StickmanPlayer[]
+  ): boolean {
     let completedNow = false;
 
     if (this.active) {
@@ -317,17 +325,83 @@ export class RefereeEngine {
         cb?.();
       }
     } else if (isOpenPlay) {
-      // Keep referee trailing play cleanly on the diagonal lane (~9m off the ball on 64m x 42m pitch)
-      const sideBias = ballPos.x >= 0 ? -8.5 : 8.5;
-      const targetX = THREE.MathUtils.clamp(ballPos.x * 0.45 + sideBias, -(PITCH_HALF_W - 3), PITCH_HALF_W - 3);
-      const targetZ = THREE.MathUtils.clamp(ballPos.z * 0.72, -(PITCH_HALF_L - 6), PITCH_HALF_L - 6);
-      _tmpDir.set(targetX - this.position.x, 0, targetZ - this.position.z);
+      // 1. Diagonal viewing lane ~9.5m off the ball (opposite flank to the active play)
+      const sideBias = ballPos.x >= 0 ? -9.5 : 9.5;
+      let targetX = THREE.MathUtils.clamp(ballPos.x * 0.42 + sideBias, -(PITCH_HALF_W - 2.6), PITCH_HALF_W - 2.6);
+      let targetZ = THREE.MathUtils.clamp(ballPos.z * 0.68, -(PITCH_HALF_L - 6.5), PITCH_HALF_L - 6.5);
+
+      // 2. Keep referee outside both penalty boxes during live play (edge of the box gives clear sightline)
+      const penEdgeZ = PITCH_HALF_L - PENALTY_BOX_DEPTH - 1.5;
+      if (Math.abs(targetZ) > penEdgeZ && Math.abs(targetX) < PENALTY_BOX_HALF_W + 1.5) {
+        if (Math.abs(ballPos.x) < 6.0) {
+          targetZ = Math.sign(targetZ) * penEdgeZ;
+        } else {
+          targetX = (targetX >= 0 ? 1 : -1) * Math.min(PITCH_HALF_W - 2.2, PENALTY_BOX_HALF_W + 2.0);
+        }
+      }
+
+      // 3. Ball-trajectory corridor avoidance: step perpendicular out of any fast pass/shot lane
+      let evadeX = 0;
+      let evadeZ = 0;
+      if (ballVel) {
+        const bSpd = Math.hypot(ballVel.x, ballVel.z);
+        if (bSpd > 3.2) {
+          const bnx = ballVel.x / bSpd;
+          const bnz = ballVel.z / bSpd;
+          const relX = this.position.x - ballPos.x;
+          const relZ = this.position.z - ballPos.z;
+          const along = relX * bnx + relZ * bnz;
+          if (along > -1.0 && along < Math.min(20.0, bSpd * 1.15)) {
+            const perpX = relX - bnx * along;
+            const perpZ = relZ - bnz * along;
+            const perpDist = Math.hypot(perpX, perpZ);
+            if (perpDist < 3.6) {
+              const outX = perpDist > 0.05 ? perpX / perpDist : -bnz;
+              const outZ = perpDist > 0.05 ? perpZ / perpDist : bnx;
+              const strength = ((3.6 - perpDist) / 3.6) * 5.4;
+              evadeX += outX * strength;
+              evadeZ += outZ * strength;
+            }
+          }
+        }
+      }
+
+      // 4. Direct ball & player personal-space avoidance (>= 3.4m from ball, >= 4.0m from any player)
+      const dbx = this.position.x - ballPos.x;
+      const dbz = this.position.z - ballPos.z;
+      const distBall = Math.hypot(dbx, dbz);
+      if (distBall < 3.6 && distBall > 0.04) {
+        const push = ((3.6 - distBall) / 3.6) * 4.8;
+        evadeX += (dbx / distBall) * push;
+        evadeZ += (dbz / distBall) * push;
+      }
+
+      if (players) {
+        for (let i = 0; i < players.length; i++) {
+          const p = players[i];
+          if (p.hasRedCard) continue;
+          const dpx = this.position.x - p.position.x;
+          const dpz = this.position.z - p.position.z;
+          const dP = Math.hypot(dpx, dpz);
+          if (dP < 4.0 && dP > 0.04) {
+            const push = ((4.0 - dP) / 4.0) * 4.2;
+            evadeX += (dpx / dP) * push;
+            evadeZ += (dpz / dP) * push;
+          }
+        }
+      }
+
+      const desiredX = THREE.MathUtils.clamp(targetX + evadeX, -(PITCH_HALF_W - 2.0), PITCH_HALF_W - 2.0);
+      const desiredZ = THREE.MathUtils.clamp(targetZ + evadeZ, -(PITCH_HALF_L - 4.0), PITCH_HALF_L - 4.0);
+      _tmpDir.set(desiredX - this.position.x, 0, desiredZ - this.position.z);
       const dist = _tmpDir.length();
-      if (dist > 0.6) {
-        const moveSpd = Math.min(4.6, dist * 1.4);
+      const hasUrgentEvade = evadeX * evadeX + evadeZ * evadeZ > 1.2;
+      if (dist > 0.45) {
+        const maxSpd = hasUrgentEvade ? 6.2 : 4.8;
+        const moveSpd = Math.min(maxSpd, dist * (hasUrgentEvade ? 2.1 : 1.4));
         _tmpDir.divideScalar(dist);
-        this.position.x += _tmpDir.x * moveSpd * dt;
-        this.position.z += _tmpDir.z * moveSpd * dt;
+        this.position.x = THREE.MathUtils.clamp(this.position.x + _tmpDir.x * moveSpd * dt, -(PITCH_HALF_W - 1.8), PITCH_HALF_W - 1.8);
+        this.position.z = THREE.MathUtils.clamp(this.position.z + _tmpDir.z * moveSpd * dt, -(PITCH_HALF_L - 3.5), PITCH_HALF_L - 3.5);
         this.stridePhase += moveSpd * 2.0 * dt;
       }
       const lookYaw = Math.atan2(ballPos.x - this.position.x, ballPos.z - this.position.z);

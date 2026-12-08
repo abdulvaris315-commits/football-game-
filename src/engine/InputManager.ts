@@ -221,11 +221,11 @@ export class InputManager {
     }
 
     if ((code === 'Space' || code === 'KeyJ') && this.activeKeyCharge === 'pass') {
-      const power = Math.max(0.22, this.chargePower);
+      const power = Math.max(0.12, this.chargePower);
       this.clearCharge();
       this.queuePass('ground', power);
     } else if (code === 'KeyE' && this.activeKeyCharge === 'through') {
-      const power = Math.max(0.28, this.chargePower);
+      const power = Math.max(0.18, this.chargePower);
       this.clearCharge();
       this.queueThrough('ground', power);
     } else if (code === 'KeyX' && this.activeKeyCharge === 'clear') {
@@ -284,8 +284,11 @@ export class InputManager {
   private startKeyCharge(action: ChargeableAction): void {
     this.activeKeyCharge = action;
     this.activeTouchCharge = null;
-    this.rawHoldRatio = 0.08;
-    this.chargePower = 1 - Math.pow(1 - this.rawHoldRatio, 1.8);
+    this.rawHoldRatio = action === 'pass' || action === 'through' ? 0.05 : 0.08;
+    this.chargePower =
+      action === 'pass' || action === 'through'
+        ? this.rawHoldRatio
+        : 1 - Math.pow(1 - this.rawHoldRatio, 1.8);
   }
 
   /**
@@ -400,22 +403,26 @@ export class InputManager {
   public beginTouchActionCharge(action: ChargeableAction): void {
     this.activeTouchCharge = action;
     this.activeKeyCharge = null;
-    this.rawHoldRatio = 0.08;
-    this.chargePower = 1 - Math.pow(1 - this.rawHoldRatio, 1.8);
+    this.rawHoldRatio = action === 'pass' || action === 'through' ? 0.05 : 0.08;
+    this.chargePower =
+      action === 'pass' || action === 'through'
+        ? this.rawHoldRatio
+        : 1 - Math.pow(1 - this.rawHoldRatio, 1.8);
     this.notifyUserActivity();
   }
 
   public endTouchActionGesture(action: ChargeableAction, swipe: SwipeDir): void {
-    const power = this.activeTouchCharge === action ? Math.max(0.22, this.chargePower) : 0.45;
+    const minPower = action === 'pass' ? 0.12 : action === 'through' ? 0.18 : 0.22;
+    const power = this.activeTouchCharge === action ? Math.max(minPower, this.chargePower) : 0.42;
     this.clearCharge();
     this.notifyUserActivity();
 
     if (action === 'pass') {
       const kind: PassKind = swipe === 'up' ? 'lob' : swipe === 'down' ? 'one_two' : 'ground';
-      this.queuePass(kind, swipe === 'up' ? Math.max(0.55, power) : power);
+      this.queuePass(kind, swipe === 'up' ? Math.max(0.5, power) : power);
     } else if (action === 'through') {
       const kind: ThroughKind = swipe === 'up' ? 'lob' : 'ground';
-      this.queueThrough(kind, Math.max(0.35, power));
+      this.queueThrough(kind, Math.max(0.24, power));
     } else if (action === 'clear') {
       this.queueClear(Math.max(0.62, power));
     } else if (action === 'shoot') {
@@ -522,8 +529,12 @@ export class InputManager {
     }
 
     // Frame-by-frame adaptive exponential interpolation:
-    // Instant attack from rest, high-priority turn boost on 90°-180° cuts, and crisp stop on release
-    if (dt > 0) {
+    // Instant snap when a pass/through is releasing with active stick input so quick flick-passes never lag!
+    const releasingPassNow = (this.passQueued !== null || this.throughQueued !== null) && targetLen > 0.16;
+    if (releasingPassNow) {
+      this.interpMoveX = targetX;
+      this.interpMoveZ = targetZ;
+    } else if (dt > 0) {
       const curLen = Math.hypot(this.interpMoveX, this.interpMoveZ);
       let lambda = 28.0;
       if (targetLen < 0.01) {
@@ -570,12 +581,19 @@ export class InputManager {
 
     const secondDefHeld = this.keysDown.has('KeyR') || this.touchSecondDefHeld;
 
-    // Advance non-linear ease-out charge bar synced to gameSpeed (0..60% fills in ~0.20s for snappy one-touch tiki-taka)
+    // Charge bar: linear-predictable progression for Pass/Through (distinct Short/Med/Long windows),
+    // ease-out curve preserved for Shoot/Clear.
     const chargingAction = this.activeTouchCharge ?? this.activeKeyCharge ?? 'none';
     if (chargingAction !== 'none') {
-      const rawRate = (chargingAction === 'shoot' ? 1.55 : 1.78) * this.gameSpeedSync;
-      this.rawHoldRatio = Math.min(1, this.rawHoldRatio + dt * rawRate);
-      this.chargePower = 1 - Math.pow(1 - this.rawHoldRatio, 1.8);
+      if (chargingAction === 'pass' || chargingAction === 'through') {
+        const passChargeRate = 1.48; // ~0.64s from 0.05 to 1.00 (tap <120ms = short, ~280ms = med, >450ms = long)
+        this.rawHoldRatio = Math.min(1, this.rawHoldRatio + dt * passChargeRate);
+        this.chargePower = Math.pow(this.rawHoldRatio, 1.02);
+      } else {
+        const rawRate = (chargingAction === 'shoot' ? 1.55 : 1.78) * this.gameSpeedSync;
+        this.rawHoldRatio = Math.min(1, this.rawHoldRatio + dt * rawRate);
+        this.chargePower = 1 - Math.pow(1 - this.rawHoldRatio, 1.8);
+      }
     }
 
     const hasContinuousInput =

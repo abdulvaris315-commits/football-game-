@@ -89,16 +89,32 @@ export class MatchStatsTracker {
     this.lastPasser = { team, playerId, playerName, time: this.matchElapsed };
   }
 
+  public cancelPendingPass(): void {
+    this.lastPasser = null;
+  }
+
   public recordPassCompletion(team: TeamSide, receiverId: string, receiverName: string): void {
-    if (this.lastPasser && this.lastPasser.team === team && this.matchElapsed - this.lastPasser.time < 4.5) {
-      if (this.lastPasser.playerId !== receiverId) {
-        if (team === 'home') this.homePassesCompleted += 1;
-        else this.awayPassesCompleted += 1;
-        this.bumpRating(this.lastPasser.playerId, this.lastPasser.playerName, team, 0.08);
-        this.bumpRating(receiverId, receiverName, team, 0.04);
-      }
-      this.lastPasser = null;
+    if (!this.lastPasser) return;
+
+    // Ignore the passer's own kick/follow-through touch registration so we NEVER prematurely erase the pending pass!
+    if (this.lastPasser.team === team && this.lastPasser.playerId === receiverId) {
+      return;
     }
+
+    // Opponent touched/intercepted the ball -> pending pass is incomplete
+    if (this.lastPasser.team !== team) {
+      this.lastPasser = null;
+      return;
+    }
+
+    // Teammate received the pass cleanly within the 6.5s flight window
+    if (this.matchElapsed - this.lastPasser.time < 6.5) {
+      if (team === 'home') this.homePassesCompleted += 1;
+      else this.awayPassesCompleted += 1;
+      this.bumpRating(this.lastPasser.playerId, this.lastPasser.playerName, team, 0.08);
+      this.bumpRating(receiverId, receiverName, team, 0.04);
+    }
+    this.lastPasser = null;
   }
 
   public recordShot(
@@ -109,6 +125,8 @@ export class MatchStatsTracker {
     targetGoalZ: number,
     onTarget: boolean
   ): void {
+    // A shot ends any preceding pass window cleanly
+    this.lastPasser = null;
     const dx = Math.abs(shotPos.x);
     const dz = Math.abs(targetGoalZ - shotPos.z);
     const dist = Math.hypot(dx, dz);

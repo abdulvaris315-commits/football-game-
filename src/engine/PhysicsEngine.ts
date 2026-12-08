@@ -499,6 +499,14 @@ export class PhysicsEngine {
       if (p.role === 'GK' || p.hasBallPossession || p.dribbleTouchCooldown > 0.12 || p.hasRedCard) continue;
       if (ball.lastTouchPlayerId === p.id) continue;
 
+      // Never ricochet a teammate's pass off the receiving player's body before first-touch cushioning runs!
+      const isTeammatePassReception =
+        p.team === ball.lastTouchTeam &&
+        ball.lastShotTeam === null &&
+        (ball.activePassTimer > 0 || speed < 17.8) &&
+        ball.position.y < 1.38;
+      if (isTeammatePassReception) continue;
+
       const playerTopY = p.isTackling ? 0.65 : 1.72 + (p.impactStats.heightMeters - 1.8) * 0.6;
       if (ball.position.y > playerTopY + ball.radius) continue;
 
@@ -521,6 +529,7 @@ export class PhysicsEngine {
           ball.spin.multiplyScalar(0.5);
           ball.lastTouchTeam = p.team;
           ball.lastTouchPlayerId = p.id;
+          ball.clearActivePass();
           p.dribbleTouchCooldown = 0.24;
           sound.playBounce(Math.min(10, Math.abs(vn) * 0.55));
           return;
@@ -530,90 +539,148 @@ export class PhysicsEngine {
   }
 
   /**
-   * Resolves shoulder-to-shoulder physical duels and realistic player spacing using
-   * Strength vs Balance weights so players never clip or stack on top of the ball.
+   * Resolves shoulder-to-shoulder physical duels and realistic personal-space separation using
+   * Strength vs Balance weights across 2 relaxation passes so players never clip, stack,
+   * or overlap with each other or with a holding/diving goalkeeper.
    */
   public resolveShoulderDuels(homePlayers: StickmanPlayer[], awayPlayers: StickmanPlayer[]): void {
-    const oppMinDist = 0.92;
-    const mateMinDist = 1.04;
+    const oppMinDist = 1.04;
+    const mateMinDist = 1.2;
+    const gkHoldMinDist = 1.42;
     const allCount = homePlayers.length + awayPlayers.length;
 
     const getPlayer = (idx: number): StickmanPlayer =>
       idx < homePlayers.length ? homePlayers[idx] : awayPlayers[idx - homePlayers.length];
 
-    for (let i = 0; i < allCount; i++) {
-      const a = getPlayer(i);
-      if (a.hasRedCard) continue;
-      for (let j = i + 1; j < allCount; j++) {
-        const b = getPlayer(j);
-        if (b.hasRedCard) continue;
-        const minDist = a.team === b.team ? mateMinDist : oppMinDist;
-        const dx = b.position.x - a.position.x;
-        const dz = b.position.z - a.position.z;
-        const distSq = dx * dx + dz * dz;
-        if (distSq > 0.0001 && distSq < minDist * minDist) {
-          // Never displace a goalkeeper securely holding the ball
-          if (a.poseMode === 'gk_holding' || b.poseMode === 'gk_holding') continue;
+    const maxPitchX = PITCH_HALF_W - 0.55;
+    const maxPitchZ = PITCH_HALF_L - 0.55;
+
+    for (let pass = 0; pass < 2; pass++) {
+      for (let i = 0; i < allCount; i++) {
+        const a = getPlayer(i);
+        if (a.hasRedCard) continue;
+        for (let j = i + 1; j < allCount; j++) {
+          const b = getPlayer(j);
+          if (b.hasRedCard) continue;
+
+          const aGkProtected = a.poseMode === 'gk_holding' || a.isDiving;
+          const bGkProtected = b.poseMode === 'gk_holding' || b.isDiving;
+          const minDist =
+            aGkProtected || bGkProtected
+              ? gkHoldMinDist
+              : a.team === b.team
+                ? mateMinDist
+                : oppMinDist;
+
+          let dx = b.position.x - a.position.x;
+          let dz = b.position.z - a.position.z;
+          let distSq = dx * dx + dz * dz;
+          if (distSq >= minDist * minDist) continue;
+
+          // Deterministic fallback normal if two players somehow share exact coordinates
+          if (distSq < 0.0001) {
+            dx = i % 2 === 0 ? 0.05 : -0.05;
+            dz = j % 2 === 0 ? 0.05 : -0.05;
+            distSq = dx * dx + dz * dz;
+          }
 
           const dist = Math.sqrt(distSq);
-          const overlap = Math.min(minDist - dist, 0.14);
+          const overlap = Math.min(minDist - dist, 0.38);
           const nx = dx / dist;
           const nz = dz / dist;
 
+          // Protect a holding/diving goalkeeper from displacement while pushing the other player 100% clear
+          if (aGkProtected && !bGkProtected) {
+            b.position.x = THREE.MathUtils.clamp(b.position.x + nx * overlap, -maxPitchX, maxPitchX);
+            b.position.z = THREE.MathUtils.clamp(b.position.z + nz * overlap, -maxPitchZ, maxPitchZ);
+            const inward = b.velocity.x * nx + b.velocity.z * nz;
+            if (inward < 0) {
+              b.velocity.x -= nx * inward * 0.9;
+              b.velocity.z -= nz * inward * 0.9;
+            }
+            b.syncPositionImmediate();
+            continue;
+          }
+          if (bGkProtected && !aGkProtected) {
+            a.position.x = THREE.MathUtils.clamp(a.position.x - nx * overlap, -maxPitchX, maxPitchX);
+            a.position.z = THREE.MathUtils.clamp(a.position.z - nz * overlap, -maxPitchZ, maxPitchZ);
+            const inward = a.velocity.x * nx + a.velocity.z * nz;
+            if (inward > 0) {
+              a.velocity.x -= nx * inward * 0.9;
+              a.velocity.z -= nz * inward * 0.9;
+            }
+            a.syncPositionImmediate();
+            continue;
+          }
+
           if (a.team !== b.team) {
             // Opposing shoulder-to-shoulder physical duel:
-            // Ball carriers resist knockback strongly using Balance (0.58) & Strength (0.42)
+            // Ball carriers resist knockback using Balance (0.56) & Strength (0.44);
+            // ensure total separation share always resolves >= 100% of overlap so bodies stay solid!
             const weightA = a.hasBallPossession
-              ? a.impactStats.balance * 0.58 + a.impactStats.strength * 0.42
-              : a.impactStats.strength * 0.6 + a.impactStats.balance * 0.4;
+              ? a.impactStats.balance * 0.56 + a.impactStats.strength * 0.44
+              : a.impactStats.strength * 0.62 + a.impactStats.balance * 0.38;
             const weightB = b.hasBallPossession
-              ? b.impactStats.balance * 0.58 + b.impactStats.strength * 0.42
-              : b.impactStats.strength * 0.6 + b.impactStats.balance * 0.4;
+              ? b.impactStats.balance * 0.56 + b.impactStats.strength * 0.44
+              : b.impactStats.strength * 0.62 + b.impactStats.balance * 0.38;
 
-            const carrierResistA = a.hasBallPossession
-              ? 1 - THREE.MathUtils.clamp((a.impactStats.balance - 62) / 48, 0, 0.52)
-              : 1.0;
-            const carrierResistB = b.hasBallPossession
-              ? 1 - THREE.MathUtils.clamp((b.impactStats.balance - 62) / 48, 0, 0.52)
-              : 1.0;
+            const rawShareA = weightB / (weightA + weightB || 1);
+            const rawShareB = weightA / (weightA + weightB || 1);
+            const biasA = a.hasBallPossession ? rawShareA * 0.78 : rawShareA;
+            const biasB = b.hasBallPossession ? rawShareB * 0.78 : rawShareB;
+            const normSum = biasA + biasB || 1;
+            const shareA = biasA / normSum;
+            const shareB = biasB / normSum;
 
-            const total = weightA + weightB || 1;
-            const shareA = (weightB / total) * carrierResistA;
-            const shareB = (weightA / total) * carrierResistB;
+            a.position.x = THREE.MathUtils.clamp(a.position.x - nx * overlap * shareA, -maxPitchX, maxPitchX);
+            a.position.z = THREE.MathUtils.clamp(a.position.z - nz * overlap * shareA, -maxPitchZ, maxPitchZ);
+            b.position.x = THREE.MathUtils.clamp(b.position.x + nx * overlap * shareB, -maxPitchX, maxPitchX);
+            b.position.z = THREE.MathUtils.clamp(b.position.z + nz * overlap * shareB, -maxPitchZ, maxPitchZ);
 
-            a.position.x -= nx * overlap * shareA;
-            a.position.z -= nz * overlap * shareA;
-            b.position.x += nx * overlap * shareB;
-            b.position.z += nz * overlap * shareB;
-
-            // Physical shoulder impulse if rushing into contact (high-balance dribblers hold off weak challenges)
-            _relVel.subVectors(a.velocity, b.velocity);
-            const closing = _relVel.x * nx + _relVel.z * nz;
-            if (closing > 1.8) {
-              const pushBias = THREE.MathUtils.clamp((weightA - weightB) / 36, -0.45, 0.45);
-              const impA = Math.max(0.06, (0.26 - pushBias * 0.24) * carrierResistA);
-              const impB = Math.max(0.06, (0.26 + pushBias * 0.24) * carrierResistB);
-              a.velocity.x -= nx * closing * impA;
-              a.velocity.z -= nz * closing * impA;
-              b.velocity.x += nx * closing * impB;
-              b.velocity.z += nz * closing * impB;
+            // Physical shoulder-to-shoulder velocity exchange (only on first pass)
+            if (pass === 0) {
+              _relVel.subVectors(a.velocity, b.velocity);
+              const closing = _relVel.x * nx + _relVel.z * nz;
+              if (closing > 1.2) {
+                const pushBias = THREE.MathUtils.clamp((weightA - weightB) / 34, -0.45, 0.45);
+                const impA = Math.max(0.14, (0.42 - pushBias * 0.28) * shareA * 1.45);
+                const impB = Math.max(0.14, (0.42 + pushBias * 0.28) * shareB * 1.45);
+                a.velocity.x -= nx * closing * impA;
+                a.velocity.z -= nz * closing * impA;
+                b.velocity.x += nx * closing * impB;
+                b.velocity.z += nz * closing * impB;
+              }
             }
           } else {
-            const push = overlap * 0.48;
-            a.position.x -= nx * push;
-            a.position.z -= nz * push;
-            b.position.x += nx * push;
-            b.position.z += nz * push;
+            // Teammate personal-space separation: crisp equal split + damp closing velocity
+            const push = overlap * 0.52;
+            a.position.x = THREE.MathUtils.clamp(a.position.x - nx * push, -maxPitchX, maxPitchX);
+            a.position.z = THREE.MathUtils.clamp(a.position.z - nz * push, -maxPitchZ, maxPitchZ);
+            b.position.x = THREE.MathUtils.clamp(b.position.x + nx * push, -maxPitchX, maxPitchX);
+            b.position.z = THREE.MathUtils.clamp(b.position.z + nz * push, -maxPitchZ, maxPitchZ);
+            if (pass === 0) {
+              _relVel.subVectors(a.velocity, b.velocity);
+              const closing = _relVel.x * nx + _relVel.z * nz;
+              if (closing > 0.4) {
+                a.velocity.x -= nx * closing * 0.28;
+                a.velocity.z -= nz * closing * 0.28;
+                b.velocity.x += nx * closing * 0.28;
+                b.velocity.z += nz * closing * 0.28;
+              }
+            }
           }
+
+          a.syncPositionImmediate();
+          b.syncPositionImmediate();
         }
       }
     }
   }
 
   /**
-   * Authoritative Rigid Zone Corridor Calculator (Defensive & Offensive Anchoring):
-   * Shared single source of truth for AIController and PhysicsEngine so every role
-   * operates strictly inside its tactical depth & width rectangle with 100% discipline.
+   * Authoritative Tactical Zone Corridor Calculator (Defensive & Offensive Anchoring):
+   * Keeps each role structured in its lane while preserving natural football width
+   * and allowing purposeful attacking runs without collapsing teammates onto the ball.
    */
   public static computeRigidZoneBounds(
     slot: FormationSlot,
@@ -649,47 +716,49 @@ export class PhysicsEngine {
       1
     );
 
-    // Rigid role depth bands [minDepth, maxDepth] & lateral corridor half-width
+    const isWideSlot = Math.abs(slot.nx) >= 0.42;
+
+    // Role depth bands [minDepth, maxDepth] & corridor dimensions
     let minDepth = 0.14;
-    let maxDepth = 0.88;
+    let maxDepth = 0.9;
     let baseDepth = slot.nz;
-    let latHalfW = 5.0;
-    let depthHalfBand = 4.2;
+    let latHalfW = 5.4;
+    let depthHalfBand = 5.0;
 
     if (slot.role === 'DEF') {
-      minDepth = teamHasPossession ? 0.18 : 0.11;
-      maxDepth = teamHasPossession ? 0.50 : 0.38;
-      baseDepth = teamHasPossession ? 0.33 : 0.22;
-      latHalfW = teamHasPossession ? 5.0 : 4.4;
-      depthHalfBand = 3.8;
-    } else if (slot.role === 'CDM') {
-      minDepth = teamHasPossession ? 0.30 : 0.22;
-      maxDepth = teamHasPossession ? 0.62 : 0.50;
-      baseDepth = teamHasPossession ? 0.46 : 0.35;
-      latHalfW = teamHasPossession ? 5.4 : 4.8;
+      minDepth = teamHasPossession ? 0.19 : 0.11;
+      maxDepth = teamHasPossession ? 0.52 : 0.39;
+      baseDepth = teamHasPossession ? 0.34 : 0.22;
+      latHalfW = teamHasPossession ? 5.6 : 4.8;
       depthHalfBand = 4.2;
-    } else if (slot.role === 'MID') {
-      minDepth = teamHasPossession ? 0.38 : 0.28;
-      maxDepth = teamHasPossession ? 0.78 : 0.62;
-      baseDepth = teamHasPossession ? 0.56 : 0.44;
-      latHalfW = teamHasPossession ? 5.4 : 4.8;
-      depthHalfBand = 4.6;
-    } else if (slot.role === 'CAM') {
-      minDepth = teamHasPossession ? 0.44 : 0.34;
-      maxDepth = teamHasPossession ? 0.84 : 0.66;
-      baseDepth = teamHasPossession ? 0.64 : 0.50;
-      latHalfW = teamHasPossession ? 5.6 : 5.0;
+    } else if (slot.role === 'CDM') {
+      minDepth = teamHasPossession ? 0.30 : 0.21;
+      maxDepth = teamHasPossession ? 0.64 : 0.50;
+      baseDepth = teamHasPossession ? 0.46 : 0.34;
+      latHalfW = teamHasPossession ? 6.2 : 5.2;
       depthHalfBand = 4.8;
+    } else if (slot.role === 'MID') {
+      minDepth = teamHasPossession ? 0.36 : 0.27;
+      maxDepth = teamHasPossession ? 0.82 : 0.62;
+      baseDepth = teamHasPossession ? 0.56 : 0.44;
+      latHalfW = teamHasPossession ? 6.6 : 5.2;
+      depthHalfBand = 5.8;
+    } else if (slot.role === 'CAM') {
+      minDepth = teamHasPossession ? 0.44 : 0.33;
+      maxDepth = teamHasPossession ? 0.88 : 0.66;
+      baseDepth = teamHasPossession ? 0.65 : 0.50;
+      latHalfW = teamHasPossession ? 6.8 : 5.4;
+      depthHalfBand = 6.2;
     } else {
       // FWD
-      minDepth = teamHasPossession ? 0.54 : 0.42;
-      maxDepth = teamHasPossession ? 0.91 : 0.76;
+      minDepth = teamHasPossession ? 0.52 : 0.40;
+      maxDepth = teamHasPossession ? 0.93 : 0.76;
       baseDepth = teamHasPossession ? 0.76 : 0.58;
-      latHalfW = teamHasPossession ? 5.8 : 5.2;
-      depthHalfBand = 5.4;
+      latHalfW = teamHasPossession ? 7.2 : 5.6;
+      depthHalfBand = 7.0;
     }
 
-    const ballShift = (ballProgress - 0.5) * (teamHasPossession ? 0.44 : 0.40);
+    const ballShift = (ballProgress - 0.5) * (teamHasPossession ? 0.42 : 0.38);
     const effectiveDepth = THREE.MathUtils.clamp(baseDepth + ballShift, minDepth, maxDepth);
     const anchorZ = THREE.MathUtils.clamp(
       ownGoalZ + attackDir * (effectiveDepth * REGULATION_PITCH.length),
@@ -697,16 +766,18 @@ export class PhysicsEngine {
       maxZ
     );
 
-    const halfW = PITCH_HALF_W * 0.86;
-    const baseLaneX = slot.nx * halfW * signX * (teamHasPossession ? 0.84 : 0.68);
-    const ballSway = ballPos.x * (teamHasPossession ? 0.36 : 0.42);
+    // Preserve natural pitch width in possession (especially wingers) and compact defensively without collapsing into one spot
+    const halfW = PITCH_HALF_W * 0.9;
+    const widthScale = teamHasPossession ? (isWideSlot ? 0.98 : 0.88) : 0.72;
+    const baseLaneX = slot.nx * halfW * signX * widthScale;
+    const swayFactor = teamHasPossession ? (isWideSlot ? 0.14 : 0.22) : 0.28;
+    const ballSway = ballPos.x * swayFactor;
     const anchorX = THREE.MathUtils.clamp(
       THREE.MathUtils.clamp(baseLaneX + ballSway, baseLaneX - latHalfW, baseLaneX + latHalfW),
       -maxX,
       maxX
     );
 
-    // Rigid Z rail intersects both the role's pitch depth band and local anchor band
     const bandZ1 = THREE.MathUtils.clamp(ownGoalZ + attackDir * (minDepth * REGULATION_PITCH.length), -maxZ, maxZ);
     const bandZ2 = THREE.MathUtils.clamp(ownGoalZ + attackDir * (maxDepth * REGULATION_PITCH.length), -maxZ, maxZ);
     const roleMinZ = Math.min(bandZ1, bandZ2);
@@ -714,11 +785,11 @@ export class PhysicsEngine {
 
     out.anchorX = anchorX;
     out.anchorZ = anchorZ;
-    out.minX = THREE.MathUtils.clamp(Math.max(baseLaneX - latHalfW, anchorX - latHalfW * 0.85), -maxX, maxX);
-    out.maxX = THREE.MathUtils.clamp(Math.min(baseLaneX + latHalfW, anchorX + latHalfW * 0.85), -maxX, maxX);
+    out.minX = THREE.MathUtils.clamp(Math.max(baseLaneX - latHalfW, anchorX - latHalfW * 0.9), -maxX, maxX);
+    out.maxX = THREE.MathUtils.clamp(Math.min(baseLaneX + latHalfW, anchorX + latHalfW * 0.9), -maxX, maxX);
     if (out.minX > out.maxX) {
-      out.minX = anchorX - 1.5;
-      out.maxX = anchorX + 1.5;
+      out.minX = anchorX - 2.0;
+      out.maxX = anchorX + 2.0;
     }
     out.minZ = Math.max(roleMinZ, anchorZ - depthHalfBand);
     out.maxZ = Math.min(roleMaxZ, anchorZ + depthHalfBand);
@@ -731,8 +802,8 @@ export class PhysicsEngine {
   }
 
   /**
-   * Enforces rigid physical zone corridors on off-ball AI players strictly via smooth
-   * velocity damping & inward steering (ZERO direct position teleports or snapping!).
+   * Enforces smooth tactical zone corridors on non-exempt off-ball AI players strictly via
+   * velocity damping & gentle inward steering (ZERO direct position teleports or snapping!).
    */
   public enforceTacticalZoneAnchors(
     dt: number,
@@ -746,8 +817,8 @@ export class PhysicsEngine {
   ): void {
     if (ball.isHeldByGK || ball.goalScoredLock || ball.outOfBoundsLock) return;
 
-    const dampOutward = Math.exp(-16 * dt);
-    const steerAlpha = 1 - Math.exp(-12 * dt);
+    const dampOutward = Math.exp(-10 * dt);
+    const steerAlpha = 1 - Math.exp(-8 * dt);
 
     for (let i = 0; i < players.length; i++) {
       const p = players[i];
@@ -774,23 +845,23 @@ export class PhysicsEngine {
         _zoneScratch
       );
 
-      if (p.position.x < _zoneScratch.minX) {
+      if (p.position.x < _zoneScratch.minX - 0.6) {
         if (p.velocity.x < 0) p.velocity.x *= dampOutward;
-        const returnSpd = THREE.MathUtils.clamp((_zoneScratch.minX - p.position.x) * 3.2, 1.2, 6.2);
+        const returnSpd = THREE.MathUtils.clamp((_zoneScratch.minX - p.position.x) * 2.4, 0.8, 5.2);
         p.velocity.x = THREE.MathUtils.lerp(p.velocity.x, returnSpd, steerAlpha);
-      } else if (p.position.x > _zoneScratch.maxX) {
+      } else if (p.position.x > _zoneScratch.maxX + 0.6) {
         if (p.velocity.x > 0) p.velocity.x *= dampOutward;
-        const returnSpd = THREE.MathUtils.clamp((_zoneScratch.maxX - p.position.x) * 3.2, -6.2, -1.2);
+        const returnSpd = THREE.MathUtils.clamp((_zoneScratch.maxX - p.position.x) * 2.4, -5.2, -0.8);
         p.velocity.x = THREE.MathUtils.lerp(p.velocity.x, returnSpd, steerAlpha);
       }
 
-      if (p.position.z < _zoneScratch.minZ) {
+      if (p.position.z < _zoneScratch.minZ - 0.8) {
         if (p.velocity.z < 0) p.velocity.z *= dampOutward;
-        const returnSpd = THREE.MathUtils.clamp((_zoneScratch.minZ - p.position.z) * 3.2, 1.2, 6.2);
+        const returnSpd = THREE.MathUtils.clamp((_zoneScratch.minZ - p.position.z) * 2.4, 0.8, 5.2);
         p.velocity.z = THREE.MathUtils.lerp(p.velocity.z, returnSpd, steerAlpha);
-      } else if (p.position.z > _zoneScratch.maxZ) {
+      } else if (p.position.z > _zoneScratch.maxZ + 0.8) {
         if (p.velocity.z > 0) p.velocity.z *= dampOutward;
-        const returnSpd = THREE.MathUtils.clamp((_zoneScratch.maxZ - p.position.z) * 3.2, -6.2, -1.2);
+        const returnSpd = THREE.MathUtils.clamp((_zoneScratch.maxZ - p.position.z) * 2.4, -5.2, -0.8);
         p.velocity.z = THREE.MathUtils.lerp(p.velocity.z, returnSpd, steerAlpha);
       }
     }

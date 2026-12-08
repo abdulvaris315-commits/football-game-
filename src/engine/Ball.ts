@@ -13,6 +13,18 @@ const _toBall = new THREE.Vector3();
 const _normal = new THREE.Vector3();
 
 export const BALL_GRAVITY = -16.2; // Balanced gravity for soft, readable lob arcs & header timing
+export const BALL_AIR_DRAG = 0.20;
+export const BALL_ROLL_FRICTION_LOW = 1.42; // Deceleration at slow rolling speeds (<= 6 m/s)
+export const BALL_ROLL_FRICTION_HIGH = 0.72; // Smooth turf glide at fast driven pass speeds (>= 20 m/s)
+
+/**
+ * Smooth continuous turf rolling deceleration (m/s^2) as a function of ground speed.
+ * Shared by Ball.stepPhysics and PassingSystem solvers so predicted arrival speeds & flight times match 1:1.
+ */
+export function computeGroundRollAccel(horizSpeed: number): number {
+  const speedT = THREE.MathUtils.clamp((horizSpeed - 6.0) / 14.0, 0, 1);
+  return THREE.MathUtils.lerp(BALL_ROLL_FRICTION_LOW, BALL_ROLL_FRICTION_HIGH, speedT);
+}
 
 /**
  * 3D Football with procedural panel texture, contact shadow,
@@ -43,6 +55,14 @@ export class Ball {
   public lastShotSuccessProb = 0.5;
   public isHeldByGK = false;
   public heldByGKTeam: TeamSide | null = null;
+
+  // Live pass-in-flight metadata (zero GC) so receivers anticipate & body deflections never sabotage receptions
+  public activePassTeam: TeamSide | null = null;
+  public activePassReceiverId: string | null = null;
+  public readonly activePassTargetPos = new THREE.Vector3();
+  public activePassIsThrough = false;
+  public activePassTimer = 0;
+
   public onWoodworkHit: ((pos: THREE.Vector3, normal: THREE.Vector3, speed: number, goalIndex: number) => void) | null = null;
   private autoResetTimer = 0;
 
@@ -52,8 +72,7 @@ export class Ball {
   public readonly gravityAccel = BALL_GRAVITY; // -16.2 m/s^2 soft hang-time on lobs
   private readonly gravity = BALL_GRAVITY;
   private readonly groundRestitution = 0.44;
-  private readonly airDrag = 0.20;
-  private readonly grassRollingFriction = 1.78;
+  private readonly airDrag = BALL_AIR_DRAG;
   public readonly magnusCoeff = 0.068; // Pronounced Finesse & Bézier penalty curl around the keeper
   public lastGoalMarginMeters = 0.5;
 
@@ -213,6 +232,7 @@ export class Ball {
     this.lastTouchPlayerId = null;
     this.lastShotTimeSec = -10;
     this.lastShotTeam = null;
+    this.clearActivePass();
     this.syncVisuals();
   }
 
@@ -228,7 +248,67 @@ export class Ball {
     this.autoResetTimer = 0;
     this.lastShotTimeSec = -10;
     this.lastShotTeam = null;
+    this.clearActivePass();
     this.syncVisuals();
+  }
+
+  public markPassInFlight(
+    team: TeamSide,
+    receiverId: string | null,
+    targetX: number,
+    targetZ: number,
+    isThrough = false,
+    duration = 2.4
+  ): void {
+    this.activePassTeam = team;
+    this.activePassReceiverId = receiverId;
+    this.activePassTargetPos.set(targetX, this.radius, targetZ);
+    this.activePassIsThrough = isThrough;
+    this.activePassTimer = duration;
+  }
+
+  public clearActivePass(): void {
+    this.activePassTeam = null;
+    this.activePassReceiverId = null;
+    this.activePassIsThrough = false;
+    this.activePassTimer = 0;
+  }
+
+  /**
+   * Predicts where a rolling ground ball will be after `tSec` seconds using the exact
+   * airDrag + continuous turf rolling friction equations from stepPhysics (zero GC).
+   */
+  public predictGroundPosition(tSec: number, out: THREE.Vector3): THREE.Vector3 {
+    let px = this.position.x;
+    let pz = this.position.z;
+    let vx = this.velocity.x;
+    let vz = this.velocity.z;
+    const clampedT = THREE.MathUtils.clamp(tSec, 0, 2.2);
+    const steps = 6;
+    const stepDt = clampedT / steps;
+
+    for (let i = 0; i < steps; i++) {
+      const spd = Math.hypot(vx, vz);
+      if (spd <= 0.04) break;
+      const dragScale = Math.max(0, 1 - this.airDrag * stepDt);
+      vx *= dragScale;
+      vz *= dragScale;
+      const postDragSpd = Math.hypot(vx, vz);
+      if (postDragSpd > 0.02) {
+        const drop = computeGroundRollAccel(postDragSpd) * stepDt;
+        const rollScale = Math.max(0, postDragSpd - drop) / postDragSpd;
+        vx *= rollScale;
+        vz *= rollScale;
+      }
+      px += vx * stepDt;
+      pz += vz * stepDt;
+    }
+
+    return out.set(
+      THREE.MathUtils.clamp(px, -(PITCH_HALF_W - 0.6), PITCH_HALF_W - 0.6),
+      this.radius,
+      THREE.MathUtils.clamp(pz, -(PITCH_HALF_L - 0.8), PITCH_HALF_L - 0.8)
+    );
   }
 
   /**
@@ -236,6 +316,7 @@ export class Ball {
    * (zero keeper pre-reaction during windup, dribbling, or normal passes).
    */
   public markShotTriggered(team: TeamSide, successProb = 0.5): number {
+    this.clearActivePass();
     this.lastShotId += 1;
     this.lastShotTimeSec = performance.now() * 0.001;
     this.lastShotTeam = team;
@@ -251,6 +332,7 @@ export class Ball {
   ): void {
     this.isHeldByGK = false;
     this.heldByGKTeam = null;
+    this.clearActivePass();
     // Invalidate any prior shot trigger; ONLY actual shots explicitly call ball.markShotTriggered() AFTER kick()
     this.lastShotTeam = null;
     this.lastShotTimeSec = -10;
@@ -580,7 +662,15 @@ export class Ball {
     if (this.isHeldByGK) {
       this.velocity.set(0, 0, 0);
       this.spin.set(0, 0, 0);
+      this.clearActivePass();
       return;
+    }
+
+    if (this.activePassTimer > 0) {
+      this.activePassTimer = Math.max(0, this.activePassTimer - dt);
+      if (this.activePassTimer <= 0) {
+        this.clearActivePass();
+      }
     }
 
     // 1. Gravity
@@ -604,7 +694,7 @@ export class Ball {
     this.prevPosition.copy(this.position);
     this.position.addScaledVector(this.velocity, dt);
 
-    // 5. Ground collision, spin-induced kick-off bounce & driven-pass turf friction
+    // 5. Ground collision, spin-induced kick-off bounce & smooth continuous turf friction
     if (this.position.y <= this.radius) {
       this.position.y = this.radius;
 
@@ -630,9 +720,8 @@ export class Ball {
         this.velocity.y = 0;
         const horizSpeed = Math.hypot(this.velocity.x, this.velocity.z);
         if (horizSpeed > 0.02) {
-          // Crisp driven passes (>10 m/s) glide with low early turf drag before decelerating naturally
-          const drivenBypass = horizSpeed > 15.0 ? 0.36 : horizSpeed > 10.0 ? 0.56 : 0.88;
-          const drop = this.grassRollingFriction * drivenBypass * dt;
+          // Smooth continuous rolling deceleration (eliminates abrupt speed-threshold braking jumps)
+          const drop = computeGroundRollAccel(horizSpeed) * dt;
           const scale = Math.max(0, horizSpeed - drop) / horizSpeed;
           this.velocity.x *= scale;
           this.velocity.z *= scale;
